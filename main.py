@@ -16,6 +16,8 @@ from services.data_store_service import DataStoreService
 from services.review_service import ReviewService
 from services.sync_service import SyncService
 from services.achievement_service import AchievementService
+from services.ddr_service import DDRService
+from services.blockchain_service import BlockchainService
 from views.main_view import MainView
 from views.notification_view import NotificationView
 from controllers.main_controller import MainController
@@ -67,6 +69,16 @@ def check_dependencies() -> tuple[bool, list[str]]:
     except ImportError:
         logger.info("openai 未安装，LLM复盘功能将不可用")
     
+    try:
+        import sklearn
+    except ImportError:
+        logger.info("scikit-learn 未安装，DDR高级统计模型将不可用")
+    
+    try:
+        from web3 import Web3
+    except ImportError:
+        logger.info("web3.py 未安装，区块链功能将不可用")
+    
     if missing_deps:
         logger.error(f"缺少核心依赖: {', '.join(missing_deps)}")
         return False, missing_deps
@@ -83,6 +95,8 @@ class DependencyContainer:
         self._data_store_service: DataStoreService | None = None
         self._review_service: ReviewService | None = None
         self._sync_service: SyncService | None = None
+        self._ddr_service: DDRService | None = None
+        self._blockchain_service: BlockchainService | None = None
         self._achievement_service: AchievementService | None = None
         self._main_view: MainView | None = None
         self._notification_view: NotificationView | None = None
@@ -156,12 +170,49 @@ class DependencyContainer:
             logger.info("SyncService 已创建")
         return self._sync_service
     
+    def get_ddr_service(self) -> DDRService | None:
+        if not getattr(config, 'DDR_ENABLED', True):
+            return None
+        
+        if self._ddr_service is None:
+            data_store = self.get_data_store_service()
+            self._ddr_service = DDRService(data_store_service=data_store)
+            logger.info("DDRService 已创建")
+        return self._ddr_service
+    
+    def get_blockchain_service(self) -> BlockchainService | None:
+        if not getattr(config, 'BLOCKCHAIN_ENABLED', False):
+            return None
+        
+        if self._blockchain_service is None:
+            self._blockchain_service = BlockchainService()
+            
+            if not getattr(config, 'INFURA_API_KEY', ''):
+                logger.warning(
+                    "INFURA_API_KEY 未配置，区块链功能将不可用。\n"
+                    "请在 config.py 中设置 INFURA_API_KEY。"
+                )
+            
+            if not getattr(config, 'NFT_CONTRACT_ADDRESS', ''):
+                logger.warning(
+                    "NFT_CONTRACT_ADDRESS 未配置，区块链NFT铸造功能将不可用。"
+                )
+            
+            logger.info("BlockchainService 已创建")
+        return self._blockchain_service
+    
     def get_achievement_service(self) -> AchievementService | None:
         if not config.ACHIEVEMENT_ENABLED:
             return None
         
         if self._achievement_service is None:
-            self._achievement_service = AchievementService()
+            ddr_service = self.get_ddr_service()
+            blockchain_service = self.get_blockchain_service()
+            
+            self._achievement_service = AchievementService(
+                ddr_service=ddr_service,
+                blockchain_service=blockchain_service
+            )
             logger.info("AchievementService 已创建")
         return self._achievement_service
     
@@ -221,12 +272,12 @@ class DependencyContainer:
 
 def main():
     print("=" * 60)
-    print("🧠 MindFlow - 自适应专注力管理系统 (增强版)")
+    print("🧠 MindFlow - 自适应专注力管理系统 (增强版 v2)")
     print("=" * 60)
     print("\n正在启动系统，请稍候...")
     
     logger.info("=" * 60)
-    logger.info("MindFlow 应用程序启动 (增强版)")
+    logger.info("MindFlow 应用程序启动 (增强版 v2)")
     logger.info("=" * 60)
     
     deps_ok, missing = check_dependencies()
@@ -247,11 +298,12 @@ def main():
     print("✓ 核心依赖检查通过")
     
     print("\n功能模块状态:")
+    print(f"  • DDR动态难度调节: {'启用' if getattr(config, 'DDR_ENABLED', True) else '禁用'}")
+    print(f"  • 区块链NFT: {'启用' if getattr(config, 'BLOCKCHAIN_ENABLED', False) else '禁用'}")
     print(f"  • 强制休息机制: {'启用' if config.RESTRICTION_ENABLED else '禁用'}")
     print(f"  • 数据持久化: {'启用' if config.DATA_STORE_ENABLED else '禁用'}")
     print(f"  • LLM复盘引擎: {'启用' if config.REVIEW_ENABLED else '禁用'}")
     print(f"  • WebSocket同步: {'启用' if config.SYNC_ENABLED else '禁用'}")
-    print(f"  • 成就系统 (NFT模拟): {'启用' if config.ACHIEVEMENT_ENABLED else '禁用'}")
     
     try:
         print("\n初始化依赖注入容器...")
@@ -262,55 +314,51 @@ def main():
         print("✓ 所有服务初始化完成")
         
         print("\n" + "=" * 60)
-        print("🚀 MindFlow 增强版系统已成功启动！")
+        print("🚀 MindFlow 增强版系统 v2 已成功启动！")
         print("=" * 60)
-        print("\n架构说明:")
-        print("  • Model层: FaceService, FocusService, TimerService")
-        print("  • 新增服务:")
-        print("    - RestrictionService: 强制休息机制")
-        print("    - DataStoreService: 数据持久化")
-        print("    - ReviewService: LLM复盘引擎")
-        print("    - SyncService: WebSocket同步")
-        print("    - AchievementService: 成就系统 (NFT模拟)")
-        print("  • View层: MainView, NotificationView")
-        print("  • Controller层: MainController")
         
-        print("\n新功能说明:")
-        print("1. 强制休息机制:")
-        print("   - 检测到高疲劳时显示警告")
-        print("   - 连续忽略后启动鼠标锁定和视频遮罩")
-        print("   - 强制用户进行物理休息")
+        print("\n新增功能说明:")
+        print("\n1. DDR动态难度调节系统:")
+        print("   - 自动分析用户历史专注数据")
+        print("   - 计算用户基线能力（平均会话时长、专注度、心流时长）")
+        print("   - 根据基线动态调整成就门槛")
+        print("   - 校准阶段: 前5个会话用于建立基线")
+        print("   - 调整规则:")
+        print("     • 如果用户平均心流时长远低于原始门槛 → 降低要求")
+        print("     • 如果用户平均专注度远低于原始门槛 → 降低要求")
+        print("     • 如果用户进度较慢 → 调整会话数要求")
         
-        print("\n2. 数据持久化:")
-        print("   - 自动保存每日专注数据")
-        print("   - 支持历史数据查询")
-        print("   - 数据保留30天")
+        print("\n2. 区块链NFT集成:")
+        print("   - 支持以太坊和Polygon测试网")
+        print("   - 成就解锁时自动铸造NFT")
+        print("   - ERC-721标准兼容")
+        print("   - 支持Sepolia、Goerli、Mumbai测试网")
+        print("   - 配置说明:")
+        print("     • 设置 INFURA_API_KEY (从 infura.io 获取)")
+        print("     • 设置 NFT_CONTRACT_ADDRESS (部署的合约地址)")
+        print("     • 设置 BLOCKCHAIN_ENABLED = True")
         
-        print("\n3. LLM复盘引擎:")
-        print("   - 集成通义千问 API")
-        print("   - 每日生成个性化复盘报告")
-        print("   - 提供心理洞察力和改进建议")
+        print("\n3. 智能合约ABI:")
+        print("   - 已内置 ERC-721 兼容合约 ABI")
+        print("   - 支持 safeMint 铸造函数")
+        print("   - 支持 tokenURI 元数据存储")
         
-        print("\n4. WebSocket同步:")
-        print("   - 端口 8765 监听连接")
-        print("   - 实时同步专注状态到手机端")
-        print("   - 心流状态时建议勿扰模式")
-        
-        print("\n5. 成就系统 (NFT模拟):")
-        print("   - 14个成就定义 (普通到传说级)")
-        print("   - 解锁成就时自动铸造模拟NFT")
-        print("   - SHA256哈希确保唯一性")
+        print("\nDDR调整示例:")
+        print("   假设用户平均心流时长只有 15 分钟")
+        print("   原始成就 '深度沉浸' 要求 30 分钟")
+        print("   DDR系统将自动调整为 15-20 分钟")
+        print("   成就描述会显示: '单次心流状态持续15分钟以上 (原30分钟，已根据您的表现动态调整)'")
         
         print("\n使用说明:")
         print("1. 点击「📷 开启摄像头」开始面部检测")
         print("2. 点击「▶️ 开始工作」启动番茄钟")
-        print("3. 系统会自动检测您的专注状态并调整计时")
-        print("4. 高疲劳时会显示警告，连续忽略将启动强制休息")
-        print("5. 会话数据自动保存，成就自动解锁")
+        print("3. 系统自动记录您的专注模式并建立基线")
+        print("4. 5个会话后，DDR系统开始动态调整成就门槛")
+        print("5. 解锁成就时可选择铸造区块链NFT（需配置）")
         
         print("\n祝您工作愉快！")
         
-        logger.info("MindFlow 增强版应用程序启动成功")
+        logger.info("MindFlow 增强版应用程序 v2 启动成功")
         container.run()
         
     except DependencyError as e:

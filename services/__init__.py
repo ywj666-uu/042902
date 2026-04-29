@@ -7,7 +7,12 @@ from .review_service import ReviewService, ReviewResult, ReviewStatus
 from .sync_service import SyncService, SyncState, ConnectedClient, AppStateSnapshot
 from .achievement_service import (
     AchievementService, AchievementDefinition, UnlockedAchievement,
-    SimulatedNFT, AchievementRarity
+    SimulatedNFT, AchievementRarity, AdjustmentDirection, DynamicThreshold
+)
+from .ddr_service import DDRService, DDRState, AdjustmentDirection
+from .blockchain_service import (
+    BlockchainService, NetworkType, NFTState, WalletInfo, OnChainNFT,
+    generate_new_wallet, NETWORK_CONFIGS, MINDFLOW_NFT_ABI
 )
 
 __all__ = [
@@ -19,5 +24,8 @@ __all__ = [
     'ReviewService', 'ReviewResult', 'ReviewStatus',
     'SyncService', 'SyncState', 'ConnectedClient', 'AppStateSnapshot',
     'AchievementService', 'AchievementDefinition', 'UnlockedAchievement',
-    'SimulatedNFT', 'AchievementRarity'
+    'SimulatedNFT', 'AchievementRarity', 'AdjustmentDirection', 'DynamicThreshold',
+    'DDRService', 'DDRState',
+    'BlockchainService', 'NetworkType', 'NFTState', 'WalletInfo', 'OnChainNFT',
+    'generate_new_wallet', 'NETWORK_CONFIGS', 'MINDFLOW_NFT_ABI'
 ]

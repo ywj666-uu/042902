@@ -8,3 +8,6 @@ matplotlib>=3.3.0
 pynput>=1.7.6
 websockets>=12.0
 openai>=1.0.0
+
+scikit-learn>=1.0.0
+web3>=6.0.0
