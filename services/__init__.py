@@ -10,9 +10,15 @@ from .achievement_service import (
     SimulatedNFT, AchievementRarity, AdjustmentDirection, DynamicThreshold
 )
 from .ddr_service import DDRService, DDRState, AdjustmentDirection
+from .wallet_manager import (
+    WalletManager, WalletType, KeyDerivationType,
+    WalletIdentity, HDPath, DEFAULT_HD_PATH, ETHEREUM_DEFAULT_HD_PATH, BIP39_WORDLIST_EN
+)
 from .blockchain_service import (
     BlockchainService, NetworkType, NFTState, WalletInfo, OnChainNFT,
-    generate_new_wallet, NETWORK_CONFIGS, MINDFLOW_NFT_ABI
+    NFTRarity, NFTSessionMetrics, NFTTrait,
+    RARITY_CONFIG, RARITY_ORDER, NETWORK_CONFIGS, MINDFLOW_NFT_ABI,
+    generate_new_wallet
 )
 
 __all__ = [
@@ -26,6 +32,10 @@ __all__ = [
     'AchievementService', 'AchievementDefinition', 'UnlockedAchievement',
     'SimulatedNFT', 'AchievementRarity', 'AdjustmentDirection', 'DynamicThreshold',
     'DDRService', 'DDRState',
+    'WalletManager', 'WalletType', 'KeyDerivationType',
+    'WalletIdentity', 'HDPath', 'DEFAULT_HD_PATH', 'ETHEREUM_DEFAULT_HD_PATH', 'BIP39_WORDLIST_EN',
     'BlockchainService', 'NetworkType', 'NFTState', 'WalletInfo', 'OnChainNFT',
-    'generate_new_wallet', 'NETWORK_CONFIGS', 'MINDFLOW_NFT_ABI'
+    'NFTRarity', 'NFTSessionMetrics', 'NFTTrait',
+    'RARITY_CONFIG', 'RARITY_ORDER', 'NETWORK_CONFIGS', 'MINDFLOW_NFT_ABI',
+    'generate_new_wallet'
 ]

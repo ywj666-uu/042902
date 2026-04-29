@@ -17,6 +17,7 @@ from services.review_service import ReviewService
 from services.sync_service import SyncService
 from services.achievement_service import AchievementService
 from services.ddr_service import DDRService
+from services.wallet_manager import WalletManager
 from services.blockchain_service import BlockchainService
 from views.main_view import MainView
 from views.notification_view import NotificationView
@@ -96,6 +97,7 @@ class DependencyContainer:
         self._review_service: ReviewService | None = None
         self._sync_service: SyncService | None = None
         self._ddr_service: DDRService | None = None
+        self._wallet_manager: WalletManager | None = None
         self._blockchain_service: BlockchainService | None = None
         self._achievement_service: AchievementService | None = None
         self._main_view: MainView | None = None
@@ -180,12 +182,24 @@ class DependencyContainer:
             logger.info("DDRService 已创建")
         return self._ddr_service
     
+    def get_wallet_manager(self) -> WalletManager | None:
+        if not getattr(config, 'WALLET_MANAGER_ENABLED', True):
+            return None
+        
+        if self._wallet_manager is None:
+            self._wallet_manager = WalletManager()
+            logger.info("WalletManager 已创建")
+        return self._wallet_manager
+    
     def get_blockchain_service(self) -> BlockchainService | None:
         if not getattr(config, 'BLOCKCHAIN_ENABLED', False):
             return None
         
         if self._blockchain_service is None:
-            self._blockchain_service = BlockchainService()
+            wallet_manager = self.get_wallet_manager()
+            self._blockchain_service = BlockchainService(
+                wallet_manager=wallet_manager
+            )
             
             if not getattr(config, 'INFURA_API_KEY', ''):
                 logger.warning(

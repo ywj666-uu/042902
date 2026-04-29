@@ -4,12 +4,14 @@ import time
 import threading
 import logging
 import hashlib
+import math
+import secrets
+import uuid
 from typing import Dict, Any, List, Optional, Callable, Tuple
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from enum import Enum
-import uuid
-import secrets
+from collections import OrderedDict
 
 import config
 from core.events import (
@@ -35,6 +37,76 @@ class NFTState(Enum):
     MINTED = "minted"
     CONFIRMED = "confirmed"
     FAILED = "failed"
+
+
+class NFTRarity(Enum):
+    COMMON = "Common"
+    UNCOMMON = "Uncommon"
+    RARE = "Rare"
+    EPIC = "Epic"
+    LEGENDARY = "Legendary"
+
+
+RARITY_CONFIG = {
+    NFTRarity.COMMON: {
+        'min_duration': 0,
+        'max_duration': 15,
+        'min_flow': 0,
+        'color': '#9CA3AF',
+        'weight': 1
+    },
+    NFTRarity.UNCOMMON: {
+        'min_duration': 15,
+        'max_duration': 30,
+        'min_flow': 30,
+        'color': '#10B981',
+        'weight': 2
+    },
+    NFTRarity.RARE: {
+        'min_duration': 30,
+        'max_duration': 60,
+        'min_flow': 50,
+        'color': '#3B82F6',
+        'weight': 4
+    },
+    NFTRarity.EPIC: {
+        'min_duration': 60,
+        'max_duration': 90,
+        'min_flow': 70,
+        'color': '#8B5CF6',
+        'weight': 8
+    },
+    NFTRarity.LEGENDARY: {
+        'min_duration': 90,
+        'max_duration': 999999,
+        'min_flow': 85,
+        'color': '#F59E0B',
+        'weight': 16
+    }
+}
+
+
+RARITY_ORDER = [NFTRarity.COMMON, NFTRarity.UNCOMMON, NFTRarity.RARE, NFTRarity.EPIC, NFTRarity.LEGENDARY]
+
+
+@dataclass
+class NFTSessionMetrics:
+    duration_minutes: float = 0.0
+    avg_focus: float = 0.0
+    avg_flow_value: float = 0.0
+    flow_duration_minutes: float = 0.0
+    total_yawns: int = 0
+    force_breaks: int = 0
+    pomodoros_completed: int = 0
+    session_quality_score: float = 0.0
+
+
+@dataclass
+class NFTTrait:
+    trait_type: str
+    value: Any
+    display_type: Optional[str] = None
+    max_value: Optional[int] = None
 
 
 NETWORK_CONFIGS = {
@@ -501,7 +573,7 @@ class OnChainNFT:
 
 
 class BlockchainService:
-    def __init__(self, enabled: bool = True):
+    def __init__(self, enabled: bool = True, wallet_manager=None):
         self._enabled = enabled and getattr(config, 'BLOCKCHAIN_ENABLED', False)
         self._lock = threading.RLock()
         
@@ -523,14 +595,31 @@ class BlockchainService:
         
         self._event_listeners: Dict[EventType, List[Callable]] = {}
         
+        self._wallet_manager = wallet_manager
+        self._eth_account_available = False
+        
         self._check_web3()
+        self._check_eth_account()
         
         self._load_data()
         
         logger.info(
             f"BlockchainService 初始化完成 (enabled={self._enabled}, "
-            f"web3_available={self._web3_available})"
+            f"web3_available={self._web3_available}, "
+            f"wallet_manager={'已集成' if wallet_manager else '未集成'})"
         )
+    
+    def _check_eth_account(self):
+        try:
+            from eth_account import Account
+            Account.enable_unaudited_hdwallet_features()
+            self._eth_account_available = True
+            logger.info("eth_account 库已加载，HD钱包功能可用")
+        except ImportError:
+            logger.warning("eth_account 未安装，HD钱包功能将不可用。运行: pip install eth-account")
+            self._eth_account_available = False
+        except Exception as e:
+            logger.warning(f"eth_account 初始化失败: {e}")
     
     def _check_web3(self):
         try:
@@ -726,31 +815,491 @@ class BlockchainService:
             logger.error(f"连接钱包失败: {e}")
             return False, str(e)
     
+    def generate_and_connect_wallet(self, word_count: int = 12, 
+                                     network: NetworkType = None) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        if not self._wallet_manager:
+            return False, "WalletManager 未初始化", None
+        
+        if not self._wallet_manager.is_hd_available:
+            return False, "eth_account 库未安装", None
+        
+        try:
+            mnemonic, private_key, address = self._wallet_manager.generate_mnemonic(word_count)
+            
+            wallet_name = f"MindFlow Wallet ({word_count} words)"
+            wallet_id, _ = self._wallet_manager.create_keystore(
+                private_key=private_key,
+                password="",
+                wallet_name=wallet_name
+            )
+            
+            if network:
+                connected, msg = self.connect_network(network)
+                if not connected:
+                    logger.warning(f"连接网络失败: {msg}")
+            
+            if self._w3 and self._w3.is_connected():
+                self.connect_wallet(private_key)
+            
+            wallet_info = {
+                'wallet_id': wallet_id,
+                'address': address,
+                'mnemonic': mnemonic,
+                'private_key': private_key,
+                'word_count': word_count
+            }
+            
+            logger.info(f"已生成并连接新钱包: {address[:6]}...{address[-4:]}")
+            
+            return True, "钱包已生成并保存", wallet_info
+        
+        except Exception as e:
+            logger.error(f"生成钱包失败: {e}")
+            return False, str(e), None
+    
+    def connect_from_mnemonic(self, mnemonic: str, 
+                               passphrase: str = "",
+                               hd_path: str = None,
+                               network: NetworkType = None,
+                               save_wallet: bool = True,
+                               wallet_name: str = "") -> Tuple[bool, str, Optional[str]]:
+        if not self._wallet_manager:
+            return False, "WalletManager 未初始化", None
+        
+        try:
+            private_key, address = self._wallet_manager.mnemonic_to_private_key(
+                mnemonic=mnemonic,
+                passphrase=passphrase,
+                hd_path=hd_path
+            )
+            
+            wallet_id = None
+            if save_wallet:
+                wallet_id, _ = self._wallet_manager.create_keystore(
+                    private_key=private_key,
+                    password="",
+                    wallet_name=wallet_name or f"Imported via Mnemonic"
+                )
+            
+            if network:
+                connected, msg = self.connect_network(network)
+                if not connected:
+                    logger.warning(f"连接网络失败: {msg}")
+            
+            if self._w3 and self._w3.is_connected():
+                self.connect_wallet(private_key)
+            
+            logger.info(f"已从助记词恢复钱包: {address[:6]}...{address[-4:]}")
+            
+            return True, f"钱包已恢复: {address[:6]}...{address[-4:]}", wallet_id
+        
+        except Exception as e:
+            logger.error(f"从助记词恢复钱包失败: {e}")
+            return False, str(e), None
+    
+    def import_metamask_keystore(self, keystore_json: str, 
+                                   password: str,
+                                   network: NetworkType = None,
+                                   wallet_name: str = "") -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        if not self._wallet_manager:
+            return False, "WalletManager 未初始化", None
+        
+        try:
+            private_key, address = self._wallet_manager.decrypt_keystore(
+                json.loads(keystore_json),
+                password
+            )
+            
+            wallet_id, _ = self._wallet_manager.import_metamask_keystore(
+                keystore_json=keystore_json,
+                password=password,
+                wallet_name=wallet_name or f"MetaMask Import"
+            )
+            
+            if network:
+                connected, msg = self.connect_network(network)
+                if not connected:
+                    logger.warning(f"连接网络失败: {msg}")
+            
+            if self._w3 and self._w3.is_connected():
+                self.connect_wallet(private_key)
+            
+            wallet_info = {
+                'wallet_id': wallet_id,
+                'address': address,
+                'wallet_type': 'metamask'
+            }
+            
+            logger.info(f"已导入MetaMask钱包: {address[:6]}...{address[-4:]}")
+            
+            return True, "MetaMask钱包已导入", wallet_info
+        
+        except Exception as e:
+            logger.error(f"导入MetaMask钱包失败: {e}")
+            return False, str(e), None
+    
+    def import_metamask_keystore_file(self, filepath: str,
+                                        password: str,
+                                        network: NetworkType = None,
+                                        wallet_name: str = "") -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        try:
+            with open(filepath, 'r', encoding='utf-8') as f:
+                keystore_json = f.read()
+            
+            return self.import_metamask_keystore(
+                keystore_json=keystore_json,
+                password=password,
+                network=network,
+                wallet_name=wallet_name
+            )
+        
+        except Exception as e:
+            logger.error(f"读取MetaMask Keystore文件失败: {e}")
+            return False, str(e), None
+    
+    def connect_default_wallet(self, network: NetworkType = None) -> Tuple[bool, str]:
+        if not self._wallet_manager:
+            return False, "WalletManager 未初始化", None
+        
+        default_wallet = self._wallet_manager.get_default_wallet()
+        if not default_wallet:
+            return False, "没有默认钱包，请先生成或导入钱包"
+        
+        keystore_path = self._wallet_manager.get_keystore_path(default_wallet.address)
+        if not keystore_path:
+            return False, f"找不到钱包 {default_wallet.wallet_id} 的 Keystore 文件"
+        
+        try:
+            with open(keystore_path, 'r', encoding='utf-8') as f:
+                keystore_data = json.load(f)
+            
+            private_key, address = self._wallet_manager.decrypt_keystore(
+                keystore_data,
+                password=""
+            )
+            
+            if network:
+                connected, msg = self.connect_network(network)
+                if not connected:
+                    logger.warning(f"连接网络失败: {msg}")
+            
+            if self._w3 and self._w3.is_connected():
+                self.connect_wallet(private_key)
+            
+            logger.info(f"已连接默认钱包: {address[:6]}...{address[-4:]}")
+            
+            return True, f"已连接默认钱包: {address[:6]}...{address[-4:]}"
+        
+        except Exception as e:
+            logger.error(f"连接默认钱包失败: {e}")
+            return False, str(e)
+    
+    def list_managed_wallets(self) -> List[Dict[str, Any]]:
+        if not self._wallet_manager:
+            return []
+        
+        return self._wallet_manager.list_wallets()
+    
+    def get_wallet_status(self) -> Dict[str, Any]:
+        with self._lock:
+            status = {
+                'wallet_manager_available': self._wallet_manager is not None,
+                'has_managed_wallets': self._wallet_manager.has_wallets if self._wallet_manager else False,
+                'managed_wallet_count': self._wallet_manager.wallet_count if self._wallet_manager else 0,
+                'eth_account_available': self._eth_account_available,
+                'web3_available': self._web3_available,
+                'wallet_connected': self._wallet is not None and self._wallet.is_connected,
+                'wallet_address': self._wallet.address if self._wallet else None,
+                'wallet_balance_eth': self._wallet.balance_eth if self._wallet else 0.0
+            }
+            
+            if self._wallet_manager:
+                default_wallet = self._wallet_manager.get_default_wallet()
+                status['default_wallet'] = {
+                    'wallet_id': default_wallet.wallet_id,
+                    'address': default_wallet.address,
+                    'name': default_wallet.name,
+                    'wallet_type': default_wallet.wallet_type.value
+                } if default_wallet else None
+            
+            return status
+    
+    def calculate_rarity_from_session(self, metrics: NFTSessionMetrics, 
+                                         base_rarity_str: str) -> Tuple[NFTRarity, Dict[str, float]]:
+        rarity_map = {
+            'common': NFTRarity.COMMON,
+            'uncommon': NFTRarity.UNCOMMON,
+            'rare': NFTRarity.RARE,
+            'epic': NFTRarity.EPIC,
+            'legendary': NFTRarity.LEGENDARY
+        }
+        
+        base_rarity = rarity_map.get(base_rarity_str.lower(), NFTRarity.COMMON)
+        base_index = RARITY_ORDER.index(base_rarity)
+        
+        duration_factor = self._calculate_duration_factor(metrics.duration_minutes)
+        flow_factor = self._calculate_flow_factor(metrics.avg_flow_value)
+        focus_factor = self._calculate_focus_factor(metrics.avg_focus)
+        no_interruption_factor = self._calculate_no_interruption_factor(
+            metrics.total_yawns, metrics.force_breaks
+        )
+        
+        total_upgrade = duration_factor + flow_factor + focus_factor + no_interruption_factor
+        upgrade_levels = math.floor(total_upgrade)
+        
+        final_index = min(base_index + upgrade_levels, len(RARITY_ORDER) - 1)
+        final_rarity = RARITY_ORDER[final_index]
+        
+        upgrade_breakdown = {
+            'duration_factor': duration_factor,
+            'flow_factor': flow_factor,
+            'focus_factor': focus_factor,
+            'no_interruption_factor': no_interruption_factor,
+            'total_upgrade': total_upgrade,
+            'base_index': base_index,
+            'final_index': final_index
+        }
+        
+        logger.info(
+            f"稀有度计算: 基础={base_rarity.value}, "
+            f"会话时长={metrics.duration_minutes:.1f}分钟, "
+            f"心流值={metrics.avg_flow_value:.1f}%, "
+            f"专注度={metrics.avg_focus:.1%}, "
+            f"升级因子={total_upgrade:.2f}, "
+            f"最终稀有度={final_rarity.value}"
+        )
+        
+        return final_rarity, upgrade_breakdown
+    
+    def _calculate_duration_factor(self, duration_minutes: float) -> float:
+        if duration_minutes < 15:
+            return 0.0
+        elif duration_minutes < 30:
+            return 1.0
+        elif duration_minutes < 45:
+            return 1.5
+        elif duration_minutes < 60:
+            return 2.0
+        elif duration_minutes < 75:
+            return 2.5
+        elif duration_minutes < 90:
+            return 3.0
+        else:
+            return 4.0
+    
+    def _calculate_flow_factor(self, avg_flow_value: float) -> float:
+        flow_pct = max(0.0, min(100.0, avg_flow_value))
+        
+        if flow_pct < 30:
+            return 0.0
+        elif flow_pct < 50:
+            return 0.5
+        elif flow_pct < 60:
+            return 0.75
+        elif flow_pct < 70:
+            return 1.0
+        elif flow_pct < 80:
+            return 1.5
+        elif flow_pct < 85:
+            return 2.0
+        elif flow_pct < 90:
+            return 2.5
+        else:
+            return 3.0
+    
+    def _calculate_focus_factor(self, avg_focus: float) -> float:
+        focus = max(0.0, min(1.0, avg_focus))
+        
+        if focus < 0.5:
+            return 0.0
+        elif focus < 0.6:
+            return 0.2
+        elif focus < 0.7:
+            return 0.4
+        elif focus < 0.8:
+            return 0.6
+        elif focus < 0.85:
+            return 0.8
+        elif focus < 0.9:
+            return 1.0
+        elif focus < 0.95:
+            return 1.2
+        else:
+            return 1.5
+    
+    def _calculate_no_interruption_factor(self, yawns: int, force_breaks: int) -> float:
+        if yawns == 0 and force_breaks == 0:
+            return 0.5
+        elif force_breaks == 0:
+            return 0.25
+        else:
+            return 0.0
+    
+    def generate_traits(self, metrics: NFTSessionMetrics, 
+                        achievement_data: Dict[str, Any],
+                        final_rarity: NFTRarity,
+                        upgrade_breakdown: Dict[str, float]) -> List[Dict[str, Any]]:
+        traits = []
+        
+        traits.append({
+            "trait_type": "Rarity",
+            "value": final_rarity.value
+        })
+        
+        traits.append({
+            "trait_type": "Category",
+            "value": achievement_data.get('category', 'milestone').capitalize()
+        })
+        
+        traits.append({
+            "trait_type": "Focus Session",
+            "value": f"{int(metrics.duration_minutes)} min",
+            "display_type": "number",
+            "max_value": 180
+        })
+        
+        flow_percent = int(max(0, min(100, metrics.avg_flow_value)))
+        traits.append({
+            "trait_type": "Flow Value",
+            "value": f"{flow_percent}%",
+            "display_type": "boost_percentage",
+            "max_value": 100
+        })
+        
+        focus_percent = int(max(0, min(100, metrics.avg_focus * 100)))
+        traits.append({
+            "trait_type": "Focus Score",
+            "value": f"{focus_percent}%",
+            "display_type": "boost_percentage",
+            "max_value": 100
+        })
+        
+        quality_score = self._calculate_quality_score(metrics, final_rarity)
+        traits.append({
+            "trait_type": "Session Quality",
+            "value": quality_score,
+            "display_type": "number",
+            "max_value": 100
+        })
+        
+        if metrics.flow_duration_minutes > 0:
+            traits.append({
+                "trait_type": "In Flow",
+                "value": f"{int(metrics.flow_duration_minutes)} min"
+            })
+        
+        distraction_level = self._calculate_distraction_level(
+            metrics.total_yawns, metrics.force_breaks
+        )
+        traits.append({
+            "trait_type": "Distraction Level",
+            "value": distraction_level
+        })
+        
+        if upgrade_breakdown.get('total_upgrade', 0) > 0:
+            rarity_boost = min(5, int(math.ceil(upgrade_breakdown['total_upgrade'])))
+            traits.append({
+                "trait_type": "Rarity Boost",
+                "value": f"+{rarity_boost}",
+                "display_type": "boost_number"
+            })
+        
+        traits.append({
+            "trait_type": "Points",
+            "value": achievement_data.get('points', 10)
+        })
+        
+        return traits
+    
+    def _calculate_quality_score(self, metrics: NFTSessionMetrics, 
+                                  final_rarity: NFTRarity) -> int:
+        base_score = 50
+        
+        duration_score = min(30, metrics.duration_minutes / 3)
+        flow_score = min(25, metrics.avg_flow_value / 4)
+        focus_score = min(25, metrics.avg_focus * 30)
+        
+        if metrics.total_yawns == 0:
+            base_score += 5
+        if metrics.force_breaks == 0:
+            base_score += 5
+        
+        rarity_weight = RARITY_CONFIG[final_rarity]['weight']
+        rarity_bonus = (rarity_weight - 1) * 3
+        
+        total_score = base_score + duration_score + flow_score + focus_score + rarity_bonus
+        
+        return int(max(0, min(100, total_score)))
+    
+    def _calculate_distraction_level(self, yawns: int, force_breaks: int) -> str:
+        if force_breaks > 0:
+            return "High"
+        elif yawns > 3:
+            return "Medium"
+        elif yawns > 0:
+            return "Low"
+        else:
+            return "None"
+    
+    def _extract_session_metrics(self, metadata: Dict[str, Any],
+                                   achievement_data: Dict[str, Any]) -> NFTSessionMetrics:
+        metrics = NFTSessionMetrics()
+        
+        metrics.duration_minutes = float(metadata.get('session_duration', 0))
+        
+        avg_focus = metadata.get('session_avg_focus', 0)
+        if avg_focus > 1.0:
+            avg_focus = avg_focus / 100.0
+        metrics.avg_focus = float(avg_focus)
+        
+        avg_flow_value = metadata.get('avg_flow_value', 0)
+        if avg_flow_value <= 1.0 and avg_flow_value > 0:
+            avg_flow_value = avg_flow_value * 100
+        metrics.avg_flow_value = float(avg_flow_value)
+        
+        metrics.flow_duration_minutes = float(metadata.get('flow_duration_minutes', 0))
+        metrics.total_yawns = int(metadata.get('total_yawns', 0))
+        metrics.force_breaks = int(metadata.get('force_breaks', 0))
+        metrics.pomodoros_completed = int(metadata.get('pomodoros_completed', 0))
+        
+        return metrics
+    
     def generate_token_uri(self, achievement_data: Dict[str, Any], 
                             metadata: Dict[str, Any]) -> str:
+        metrics = self._extract_session_metrics(metadata, achievement_data)
+        
+        base_rarity_str = achievement_data.get('rarity', 'common')
+        final_rarity, upgrade_breakdown = self.calculate_rarity_from_session(
+            metrics, base_rarity_str
+        )
+        
+        traits = self.generate_traits(metrics, achievement_data, final_rarity, upgrade_breakdown)
+        
         nft_metadata = {
             "name": achievement_data.get('name', 'MindFlow Achievement'),
             "description": achievement_data.get('description', ''),
-            "image": f"data:image/svg+xml;base64,{self._generate_svg_icon(achievement_data)}",
-            "attributes": [
-                {
-                    "trait_type": "Category",
-                    "value": achievement_data.get('category', 'milestone')
-                },
-                {
-                    "trait_type": "Rarity",
-                    "value": achievement_data.get('rarity', 'common')
-                },
-                {
-                    "trait_type": "Points",
-                    "value": achievement_data.get('points', 10)
-                }
-            ],
+            "image": f"data:image/svg+xml;base64,{self._generate_svg_icon(achievement_data, final_rarity)}",
+            "external_url": "https://mindflow.app",
+            "attributes": traits,
             "properties": {
                 "achievement_id": achievement_data.get('achievement_id', ''),
                 "unlocked_at": metadata.get('unlocked_at', time.time()),
                 "session_id": metadata.get('session_id', ''),
-                "total_sessions_at_unlock": metadata.get('total_sessions_at_unlock', 0)
+                "total_sessions_at_unlock": metadata.get('total_sessions_at_unlock', 0),
+                "ddr_adjusted": metadata.get('ddr_adjusted', False),
+                "session_metrics": {
+                    "duration_minutes": metrics.duration_minutes,
+                    "avg_focus": metrics.avg_focus,
+                    "avg_flow_value": metrics.avg_flow_value,
+                    "flow_duration_minutes": metrics.flow_duration_minutes,
+                    "total_yawns": metrics.total_yawns,
+                    "force_breaks": metrics.force_breaks
+                },
+                "rarity_calculation": {
+                    "base_rarity": base_rarity_str,
+                    "final_rarity": final_rarity.value,
+                    "upgrade_breakdown": upgrade_breakdown
+                }
             }
         }
         
@@ -760,30 +1309,37 @@ class BlockchainService:
         encoded = base64.b64encode(json_str.encode('utf-8')).decode('utf-8')
         token_uri = f"data:application/json;base64,{encoded}"
         
+        logger.info(f"已生成Token URI，稀有度: {final_rarity.value}")
+        
         return token_uri
     
-    def _generate_svg_icon(self, achievement_data: Dict[str, Any]) -> str:
+    def _generate_svg_icon(self, achievement_data: Dict[str, Any], 
+                           final_rarity: NFTRarity = None) -> str:
         import base64
         
         icon = achievement_data.get('icon', '🏆')
-        rarity = achievement_data.get('rarity', 'common')
         
-        rarity_colors = {
-            'common': '#9CA3AF',
-            'uncommon': '#10B981',
-            'rare': '#3B82F6',
-            'epic': '#8B5CF6',
-            'legendary': '#F59E0B'
-        }
-        
-        color = rarity_colors.get(rarity, '#9CA3AF')
+        if final_rarity:
+            color = RARITY_CONFIG[final_rarity]['color']
+            rarity_text = final_rarity.value.upper()
+        else:
+            rarity = achievement_data.get('rarity', 'common').lower()
+            rarity_colors = {
+                'common': '#9CA3AF',
+                'uncommon': '#10B981',
+                'rare': '#3B82F6',
+                'epic': '#8B5CF6',
+                'legendary': '#F59E0B'
+            }
+            color = rarity_colors.get(rarity, '#9CA3AF')
+            rarity_text = rarity.upper()
         
         svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
             <rect width="256" height="256" rx="24" fill="#1a1a2e"/>
             <rect x="16" y="16" width="224" height="224" rx="20" fill="none" stroke="{color}" stroke-width="4"/>
             <text x="128" y="140" font-size="80" text-anchor="middle" fill="{color}">{icon}</text>
             <text x="128" y="180" font-size="16" text-anchor="middle" fill="white" font-family="Arial">MindFlow</text>
-            <text x="128" y="200" font-size="12" text-anchor="middle" fill="{color}" font-family="Arial">{rarity.upper()}</text>
+            <text x="128" y="200" font-size="12" text-anchor="middle" fill="{color}" font-family="Arial">{rarity_text}</text>
         </svg>'''
         
         return base64.b64encode(svg.encode('utf-8')).decode('utf-8')
