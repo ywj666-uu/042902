@@ -1,6 +1,6 @@
 from enum import Enum, auto
 from dataclasses import dataclass, field
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 from datetime import datetime
 import numpy as np
 
@@ -21,6 +21,16 @@ class EventType(Enum):
     CAMERA_RECOVERED = auto()
     NOTIFICATION = auto()
     APPLICATION_SHUTDOWN = auto()
+    RESTRICTION_STARTED = auto()
+    RESTRICTION_ENDED = auto()
+    RESTRICTION_WARNING = auto()
+    SESSION_SAVED = auto()
+    REVIEW_GENERATED = auto()
+    SYNC_CLIENT_CONNECTED = auto()
+    SYNC_CLIENT_DISCONNECTED = auto()
+    SYNC_STATE_SYNCED = auto()
+    ACHIEVEMENT_UNLOCKED = auto()
+    ACHIEVEMENT_NFT_MINTED = auto()
 
 
 @dataclass
@@ -137,3 +147,94 @@ class NotificationEvent(Event):
     message: str = ""
     notification_type: str = "info"
     auto_close_ms: int = 0
+
+
+@dataclass
+class RestrictionStartedEvent(Event):
+    event_type: EventType = EventType.RESTRICTION_STARTED
+    reason: str = "high_fatigue"
+    duration_seconds: int = 30
+    fatigue_score: float = 0.0
+    ignore_count: int = 0
+
+
+@dataclass
+class RestrictionEndedEvent(Event):
+    event_type: EventType = EventType.RESTRICTION_ENDED
+    reason: str = "timeout"
+    duration_seconds: int = 30
+
+
+@dataclass
+class RestrictionWarningEvent(Event):
+    event_type: EventType = EventType.RESTRICTION_WARNING
+    warning_level: int = 1
+    fatigue_score: float = 0.0
+    remaining_ignores: int = 2
+
+
+@dataclass
+class SessionSavedEvent(Event):
+    event_type: EventType = EventType.SESSION_SAVED
+    session_id: str = ""
+    duration_minutes: float = 0.0
+    avg_focus: float = 0.0
+    avg_fatigue: float = 0.0
+    flow_duration_minutes: float = 0.0
+    total_yawns: int = 0
+    total_frowns: int = 0
+    pomodoros_completed: int = 0
+
+
+@dataclass
+class ReviewGeneratedEvent(Event):
+    event_type: EventType = EventType.REVIEW_GENERATED
+    review_date: str = ""
+    review_id: str = ""
+    summary: str = ""
+    insights: List[str] = field(default_factory=list)
+    suggestions: List[str] = field(default_factory=list)
+    mood_analysis: str = ""
+    productivity_score: float = 0.0
+
+
+@dataclass
+class SyncClientConnectedEvent(Event):
+    event_type: EventType = EventType.SYNC_CLIENT_CONNECTED
+    client_id: str = ""
+    client_type: str = "mobile"
+    connection_time: datetime = field(default_factory=datetime.now)
+
+
+@dataclass
+class SyncClientDisconnectedEvent(Event):
+    event_type: EventType = EventType.SYNC_CLIENT_DISCONNECTED
+    client_id: str = ""
+    reason: str = "normal"
+
+
+@dataclass
+class SyncStateSyncedEvent(Event):
+    event_type: EventType = EventType.SYNC_STATE_SYNCED
+    state_type: str = ""
+    state_data: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class AchievementUnlockedEvent(Event):
+    event_type: EventType = EventType.ACHIEVEMENT_UNLOCKED
+    achievement_id: str = ""
+    achievement_name: str = ""
+    achievement_description: str = ""
+    achievement_rarity: str = "common"
+    unlocked_at: datetime = field(default_factory=datetime.now)
+
+
+@dataclass
+class AchievementNFTMintedEvent(Event):
+    event_type: EventType = EventType.ACHIEVEMENT_NFT_MINTED
+    nft_id: str = ""
+    achievement_id: str = ""
+    token_hash: str = ""
+    minted_at: datetime = field(default_factory=datetime.now)
+    metadata: Dict[str, Any] = field(default_factory=dict)
