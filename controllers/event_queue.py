@@ -1,6 +1,6 @@
 import queue
 import threading
-from typing import Dict, Any, Optional, Callable, List
+from typing import Dict, Any, Optional, Callable, List, Tuple
 from dataclasses import dataclass, field
 from enum import Enum, auto
 import logging
@@ -9,6 +9,15 @@ import config
 
 logging.basicConfig(level=config.LOG_LEVEL, filename=config.LOG_FILE)
 logger = logging.getLogger(__name__)
+
+
+class NotificationType(Enum):
+    CAMERA_ERROR = auto()
+    CAMERA_RECOVERED = auto()
+    WORK_FINISHED = auto()
+    BREAK_FINISHED = auto()
+    EXTENSION = auto()
+    FORCE_BREAK = auto()
 
 
 class UITaskType(Enum):
@@ -38,7 +47,7 @@ class UITask:
     data: Dict[str, Any] = field(default_factory=dict)
     callback: Optional[Callable] = None
     
-    def execute(self, view):
+    def execute(self, main_view, notification_view=None):
         try:
             handlers = {
                 UITaskType.UPDATE_TIMER: self._handle_update_timer,
@@ -63,7 +72,7 @@ class UITask:
             
             handler = handlers.get(self.task_type)
             if handler:
-                handler(view)
+                handler(main_view, notification_view)
             else:
                 logger.warning(f"Unknown task type: {self.task_type}")
             
@@ -73,81 +82,126 @@ class UITask:
         except Exception as e:
             logger.error(f"Error executing UI task {self.task_type}: {e}")
     
-    def _handle_update_timer(self, view):
+    def _handle_update_timer(self, main_view, notification_view):
         remaining = self.data.get('remaining_seconds', 0)
-        view.update_timer_display(remaining)
+        main_view.update_timer_display(remaining)
     
-    def _handle_update_state(self, view):
+    def _handle_update_state(self, main_view, notification_view):
         state = self.data.get('state', 'idle')
         color = self.data.get('color', '#ffffff')
-        view.update_state_display(state, color)
+        main_view.update_state_display(state, color)
     
-    def _handle_update_focus(self, view):
+    def _handle_update_focus(self, main_view, notification_view):
         value = self.data.get('value', 0.0)
-        view.update_focus_gauge(value)
+        main_view.update_focus_gauge(value)
     
-    def _handle_update_fatigue(self, view):
+    def _handle_update_fatigue(self, main_view, notification_view):
         value = self.data.get('value', 0.0)
-        view.update_fatigue_gauge(value)
+        main_view.update_fatigue_gauge(value)
     
-    def _handle_update_flow(self, view):
+    def _handle_update_flow(self, main_view, notification_view):
         is_in_flow = self.data.get('is_in_flow', False)
         duration = self.data.get('duration_minutes', 0.0)
-        view.update_flow_indicator(is_in_flow, duration)
+        main_view.update_flow_indicator(is_in_flow, duration)
     
-    def _handle_update_yawn(self, view):
+    def _handle_update_yawn(self, main_view, notification_view):
         count = self.data.get('count', 0)
-        view.update_yawn_count(count)
+        main_view.update_yawn_count(count)
     
-    def _handle_update_frown(self, view):
+    def _handle_update_frown(self, main_view, notification_view):
         count = self.data.get('count', 0)
-        view.update_frown_count(count)
+        main_view.update_frown_count(count)
     
-    def _handle_update_extension(self, view):
+    def _handle_update_extension(self, main_view, notification_view):
         count = self.data.get('count', 0)
         max_count = self.data.get('max_count', 3)
-        view.update_extension_count(count, max_count)
+        main_view.update_extension_count(count, max_count)
     
-    def _handle_update_face_status(self, view):
+    def _handle_update_face_status(self, main_view, notification_view):
         detected = self.data.get('detected', False)
-        view.update_face_status(detected)
+        main_view.update_face_status(detected)
     
-    def _handle_update_emotion(self, view):
+    def _handle_update_emotion(self, main_view, notification_view):
         emotion = self.data.get('emotion', 'neutral')
-        view.update_emotion_display(emotion)
+        main_view.update_emotion_display(emotion)
     
-    def _handle_update_video_frame(self, view):
+    def _handle_update_video_frame(self, main_view, notification_view):
         frame = self.data.get('frame')
         if frame is not None:
-            view.update_video_frame(frame)
+            main_view.update_video_frame(frame)
     
-    def _handle_update_pomodoro(self, view):
+    def _handle_update_pomodoro(self, main_view, notification_view):
         count = self.data.get('count', 0)
-        view.update_pomodoro_count(count)
+        main_view.update_pomodoro_count(count)
     
-    def _handle_show_notification(self, view):
-        pass
+    def _handle_show_notification(self, main_view, notification_view):
+        if notification_view is None:
+            logger.warning("Notification view is None, cannot show notification")
+            return
+        
+        notif_type = self.data.get('notification_type')
+        
+        if notif_type == NotificationType.CAMERA_ERROR:
+            error_message = self.data.get('error_message', '')
+            recoverable = self.data.get('recoverable', True)
+            notification_view.show_camera_error(
+                error_message=error_message,
+                recoverable=recoverable
+            )
+        
+        elif notif_type == NotificationType.CAMERA_RECOVERED:
+            recovery_attempts = self.data.get('recovery_attempts', 0)
+            notification_view.show_camera_recovered(
+                recovery_attempts=recovery_attempts
+            )
+        
+        elif notif_type == NotificationType.WORK_FINISHED:
+            completed_count = self.data.get('completed_count', 0)
+            is_long_break = self.data.get('is_long_break', False)
+            notification_view.show_work_finished(
+                completed_count=completed_count,
+                is_long_break=is_long_break
+            )
+        
+        elif notif_type == NotificationType.BREAK_FINISHED:
+            notification_view.show_break_finished()
+        
+        elif notif_type == NotificationType.EXTENSION:
+            minutes_added = self.data.get('minutes_added', 0)
+            extension_count = self.data.get('extension_count', 0)
+            max_extensions = self.data.get('max_extensions', 3)
+            notification_view.show_extension(
+                minutes_added=minutes_added,
+                extension_count=extension_count,
+                max_extensions=max_extensions
+            )
+        
+        elif notif_type == NotificationType.FORCE_BREAK:
+            fatigue_score = self.data.get('fatigue_score', 0.0)
+            notification_view.show_force_break(
+                fatigue_score=fatigue_score
+            )
     
-    def _handle_set_button_state(self, view):
+    def _handle_set_button_state(self, main_view, notification_view):
         button = self.data.get('button', '')
         enabled = self.data.get('enabled', True)
-        view.set_button_state(button, enabled)
+        main_view.set_button_state(button, enabled)
     
-    def _handle_set_camera_button(self, view):
+    def _handle_set_camera_button(self, main_view, notification_view):
         is_running = self.data.get('is_running', False)
-        view.set_camera_button_text(is_running)
+        main_view.set_camera_button_text(is_running)
     
-    def _handle_set_pause_button(self, view):
+    def _handle_set_pause_button(self, main_view, notification_view):
         is_paused = self.data.get('is_paused', False)
-        view.set_pause_button_text(is_paused)
+        main_view.set_pause_button_text(is_paused)
     
-    def _handle_clear_video(self, view):
-        view.clear_video_canvas()
+    def _handle_clear_video(self, main_view, notification_view):
+        main_view.clear_video_canvas()
     
-    def _handle_show_error(self, view):
+    def _handle_show_error(self, main_view, notification_view):
         title = self.data.get('title', '错误')
         message = self.data.get('message', '')
-        view.show_error_message(title, message)
+        main_view.show_error_message(title, message)
 
 
 class EventQueue:
@@ -327,4 +381,67 @@ class UITaskFactory:
         return UITask(
             task_type=UITaskType.SHOW_ERROR,
             data={'title': title, 'message': message}
+        )
+    
+    @staticmethod
+    def show_camera_error(error_message: str, recoverable: bool = True) -> UITask:
+        return UITask(
+            task_type=UITaskType.SHOW_NOTIFICATION,
+            data={
+                'notification_type': NotificationType.CAMERA_ERROR,
+                'error_message': error_message,
+                'recoverable': recoverable
+            }
+        )
+    
+    @staticmethod
+    def show_camera_recovered(recovery_attempts: int) -> UITask:
+        return UITask(
+            task_type=UITaskType.SHOW_NOTIFICATION,
+            data={
+                'notification_type': NotificationType.CAMERA_RECOVERED,
+                'recovery_attempts': recovery_attempts
+            }
+        )
+    
+    @staticmethod
+    def show_work_finished(completed_count: int, is_long_break: bool = False) -> UITask:
+        return UITask(
+            task_type=UITaskType.SHOW_NOTIFICATION,
+            data={
+                'notification_type': NotificationType.WORK_FINISHED,
+                'completed_count': completed_count,
+                'is_long_break': is_long_break
+            }
+        )
+    
+    @staticmethod
+    def show_break_finished() -> UITask:
+        return UITask(
+            task_type=UITaskType.SHOW_NOTIFICATION,
+            data={
+                'notification_type': NotificationType.BREAK_FINISHED
+            }
+        )
+    
+    @staticmethod
+    def show_extension(minutes_added: int, extension_count: int, max_extensions: int = 3) -> UITask:
+        return UITask(
+            task_type=UITaskType.SHOW_NOTIFICATION,
+            data={
+                'notification_type': NotificationType.EXTENSION,
+                'minutes_added': minutes_added,
+                'extension_count': extension_count,
+                'max_extensions': max_extensions
+            }
+        )
+    
+    @staticmethod
+    def show_force_break(fatigue_score: float) -> UITask:
+        return UITask(
+            task_type=UITaskType.SHOW_NOTIFICATION,
+            data={
+                'notification_type': NotificationType.FORCE_BREAK,
+                'fatigue_score': fatigue_score
+            }
         )

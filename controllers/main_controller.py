@@ -145,7 +145,7 @@ class MainController:
         
         for task in tasks:
             try:
-                task.execute(self._main_view)
+                task.execute(self._main_view, self._notification_view)
             except Exception as e:
                 logger.error(f"Error executing UI task: {e}")
         
@@ -175,7 +175,7 @@ class MainController:
     def _on_camera_error(self, event: CameraErrorEvent):
         logger.warning(f"Camera error: {event.error_message}")
         
-        self._main_view.after(0, lambda: self._notification_view.show_camera_error(
+        self._queue_task(UITaskFactory.show_camera_error(
             error_message=event.error_message,
             recoverable=event.recoverable
         ))
@@ -183,7 +183,7 @@ class MainController:
     def _on_camera_recovered(self, event: CameraRecoveredEvent):
         logger.info(f"Camera recovered after {event.recovery_attempts} attempts")
         
-        self._main_view.after(0, lambda: self._notification_view.show_camera_recovered(
+        self._queue_task(UITaskFactory.show_camera_recovered(
             recovery_attempts=event.recovery_attempts
         ))
     
@@ -238,13 +238,13 @@ class MainController:
     def _on_work_finished(self, event: WorkFinishedEvent):
         self._queue_task(UITaskFactory.update_pomodoro_count(event.completed_count))
         
-        self._main_view.after(0, lambda: self._notification_view.show_work_finished(
+        self._queue_task(UITaskFactory.show_work_finished(
             completed_count=event.completed_count,
             is_long_break=event.is_long_break_next
         ))
     
     def _on_break_finished(self, event: BreakFinishedEvent):
-        self._main_view.after(0, self._notification_view.show_break_finished)
+        self._queue_task(UITaskFactory.show_break_finished())
     
     def _on_extension_applied(self, event: ExtensionEvent):
         self._queue_task(UITaskFactory.update_extension_count(
@@ -252,14 +252,14 @@ class MainController:
             event.max_extensions
         ))
         
-        self._main_view.after(0, lambda: self._notification_view.show_extension(
+        self._queue_task(UITaskFactory.show_extension(
             minutes_added=event.minutes_added,
             extension_count=event.extension_count,
             max_extensions=event.max_extensions
         ))
     
     def _on_force_break_triggered(self, event: ForceBreakEvent):
-        self._main_view.after(0, lambda: self._notification_view.show_force_break(
+        self._queue_task(UITaskFactory.show_force_break(
             fatigue_score=event.fatigue_score
         ))
     
@@ -300,10 +300,10 @@ class MainController:
             
             try:
                 if not self._face_service.initialize():
-                    self._main_view.show_error_message(
+                    self._queue_task(UITaskFactory.show_error(
                         "摄像头错误",
                         "无法开启摄像头！请检查摄像头连接。"
-                    )
+                    ))
                     return
                 
                 self._stop_camera_flag = False
@@ -320,16 +320,16 @@ class MainController:
                 
             except CameraInitializationError as e:
                 logger.error(f"摄像头初始化失败: {e}")
-                self._main_view.show_error_message(
+                self._queue_task(UITaskFactory.show_error(
                     "摄像头初始化失败",
                     str(e)
-                )
+                ))
             except Exception as e:
                 logger.error(f"启动摄像头时发生错误: {e}")
-                self._main_view.show_error_message(
+                self._queue_task(UITaskFactory.show_error(
                     "错误",
                     f"启动摄像头时发生错误: {e}"
-                )
+                ))
     
     def _stop_camera(self):
         with self._lock:
@@ -350,9 +350,6 @@ class MainController:
             logger.info("摄像头已停止")
     
     def _camera_loop(self):
-        consecutive_failures = 0
-        max_failures = 30
-        
         while not self._stop_camera_flag:
             try:
                 if not self._face_service.is_camera_ready:
@@ -362,27 +359,8 @@ class MainController:
                 ret, frame = self._face_service.read_frame()
                 
                 if not ret or frame is None:
-                    consecutive_failures += 1
-                    
-                    if consecutive_failures >= max_failures:
-                        logger.warning(
-                            f"连续 {consecutive_failures} 次读取帧失败，尝试恢复..."
-                        )
-                        
-                        if self._face_service.total_recovery_attempts < self._face_service.MAX_RECOVERY_ATTEMPTS:
-                            success = self._face_service.try_recover()
-                            if success:
-                                consecutive_failures = 0
-                            else:
-                                logger.error("摄像头恢复失败")
-                        else:
-                            logger.error("已达到最大恢复尝试次数")
-                            self._stop_camera_flag = True
-                    
                     time.sleep(0.1)
                     continue
-                
-                consecutive_failures = 0
                 
                 result = self._face_service.analyze_frame(frame)
                 
@@ -391,9 +369,25 @@ class MainController:
                 
                 time.sleep(self.CAMERA_THREAD_SLEEP_MS / 1000.0)
                 
+            except CameraDisconnectedError:
+                logger.error("摄像头连接已断开，无法恢复")
+                self._queue_task(UITaskFactory.show_camera_error(
+                    error_message="摄像头连接已断开，无法自动恢复。请检查摄像头后重新启动。",
+                    recoverable=False
+                ))
+                
+                with self._lock:
+                    self._stop_camera_flag = True
+                    self._is_camera_running = False
+                
+                self._queue_task(UITaskFactory.set_camera_button_text(False))
+                self._queue_task(UITaskFactory.clear_video())
+                self._queue_task(UITaskFactory.update_face_status(False))
+                
+                break
+                
             except Exception as e:
                 logger.error(f"摄像头循环错误: {e}")
-                consecutive_failures += 1
                 time.sleep(0.5)
         
         logger.info("摄像头循环已结束")

@@ -146,24 +146,40 @@ class FaceService:
             logger.info("摄像头已释放")
     
     def try_recover(self) -> bool:
-        logger.warning(f"尝试恢复摄像头连接 (尝试次数: {self.total_recovery_attempts + 1})")
+        logger.warning(f"开始尝试恢复摄像头连接")
         
-        self.release()
-        time.sleep(self.RECOVERY_DELAY_SECONDS)
+        for attempt in range(self.MAX_RECOVERY_ATTEMPTS):
+            attempt_num = attempt + 1
+            logger.info(f"恢复尝试 {attempt_num}/{self.MAX_RECOVERY_ATTEMPTS}")
+            
+            self.release()
+            time.sleep(self.RECOVERY_DELAY_SECONDS)
+            
+            try:
+                if self._initialize_camera():
+                    self.total_recovery_attempts = attempt_num
+                    self._emit_event(CameraRecoveredEvent(
+                        recovery_attempts=attempt_num
+                    ))
+                    logger.info(f"摄像头恢复成功 (第 {attempt_num} 次尝试)")
+                    return True
+            except Exception as e:
+                logger.error(f"恢复尝试 {attempt_num} 失败: {e}")
+                continue
         
-        try:
-            if self._initialize_camera():
-                self.total_recovery_attempts += 1
-                self._emit_event(CameraRecoveredEvent(
-                    recovery_attempts=self.total_recovery_attempts
-                ))
-                logger.info(f"摄像头恢复成功 (累计尝试: {self.total_recovery_attempts})")
-                return True
-        except Exception as e:
-            logger.error(f"恢复尝试失败: {e}")
+        self.total_recovery_attempts = self.MAX_RECOVERY_ATTEMPTS
+        error_msg = f"已达到最大恢复尝试次数 ({self.MAX_RECOVERY_ATTEMPTS})，无法恢复摄像头连接"
+        logger.error(error_msg)
         
-        self.total_recovery_attempts += 1
-        return False
+        self._emit_event(CameraErrorEvent(
+            error_message=error_msg,
+            error_type="recovery_failed",
+            recoverable=False
+        ))
+        
+        raise CameraDisconnectedError(
+            camera_index=self.camera_index
+        )
     
     def read_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
         with self._lock:
@@ -175,19 +191,18 @@ class FaceService:
                 
                 if not ret or frame is None:
                     self.consecutive_failures += 1
-                    logger.warning(
+                    logger.debug(
                         f"读取帧失败 (连续失败: {self.consecutive_failures}次)"
                     )
                     
                     if self.consecutive_failures >= self.CONSECUTIVE_FAILURE_THRESHOLD:
                         self._emit_event(CameraErrorEvent(
-                            error_message=f"连续{self.consecutive_failures}次读取帧失败",
+                            error_message=f"连续{self.consecutive_failures}次读取帧失败，开始尝试恢复...",
                             error_type="frame_read",
                             recoverable=True
                         ))
                         
-                        if self.total_recovery_attempts < self.MAX_RECOVERY_ATTEMPTS:
-                            self.try_recover()
+                        self.try_recover()
                     
                     return False, None
                 
@@ -197,10 +212,28 @@ class FaceService:
             except cv2.error as e:
                 logger.error(f"OpenCV错误: {e}")
                 self.consecutive_failures += 1
+                
+                if self.consecutive_failures >= self.CONSECUTIVE_FAILURE_THRESHOLD:
+                    self._emit_event(CameraErrorEvent(
+                        error_message=f"OpenCV错误: {e}",
+                        error_type="opencv_error",
+                        recoverable=True
+                    ))
+                    self.try_recover()
+                
                 return False, None
             except Exception as e:
                 logger.error(f"读取帧时发生未知错误: {e}")
                 self.consecutive_failures += 1
+                
+                if self.consecutive_failures >= self.CONSECUTIVE_FAILURE_THRESHOLD:
+                    self._emit_event(CameraErrorEvent(
+                        error_message=f"读取帧错误: {e}",
+                        error_type="read_error",
+                        recoverable=True
+                    ))
+                    self.try_recover()
+                
                 return False, None
     
     def detect_face(self, frame: np.ndarray) -> Optional[Tuple[np.ndarray, Tuple[int, int, int, int]]]:
