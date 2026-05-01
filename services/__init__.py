@@ -14,6 +14,20 @@ from .wallet_manager import (
     WalletManager, WalletType, KeyDerivationType,
     WalletIdentity, HDPath, DEFAULT_HD_PATH, ETHEREUM_DEFAULT_HD_PATH, BIP39_WORDLIST_EN
 )
+from .focus_proof_service import (
+    FocusProofService, FocusProofType, ProofRarity, RedemptionItemType,
+    FocusSessionProof, PoWBlock, UserFocusBalance,
+    PROOF_RARITY_CONFIG, PROOF_TYPE_MULTIPLIER
+)
+from .redemption_service import (
+    RedemptionService, RedemptionStatus, PartnerType,
+    RedemptionItem, RedemptionRecord,
+    CHANGCHUN_COFFEE_PARTNERS, AR_SKIN_ITEMS, VIRTUAL_ITEMS
+)
+from .webxr_service import (
+    WebXRService, WebXRMode, WebXRClient, ARWorkspaceState,
+    WEBSOCKETS_AVAILABLE, FLASK_AVAILABLE
+)
 from .blockchain_service import (
     BlockchainService, NetworkType, NFTState, WalletInfo, OnChainNFT,
     NFTRarity, NFTSessionMetrics, NFTTrait,
@@ -34,6 +48,14 @@ __all__ = [
     'DDRService', 'DDRState',
     'WalletManager', 'WalletType', 'KeyDerivationType',
     'WalletIdentity', 'HDPath', 'DEFAULT_HD_PATH', 'ETHEREUM_DEFAULT_HD_PATH', 'BIP39_WORDLIST_EN',
+    'FocusProofService', 'FocusProofType', 'ProofRarity', 'RedemptionItemType',
+    'FocusSessionProof', 'PoWBlock', 'UserFocusBalance',
+    'PROOF_RARITY_CONFIG', 'PROOF_TYPE_MULTIPLIER',
+    'RedemptionService', 'RedemptionStatus', 'PartnerType',
+    'RedemptionItem', 'RedemptionRecord',
+    'CHANGCHUN_COFFEE_PARTNERS', 'AR_SKIN_ITEMS', 'VIRTUAL_ITEMS',
+    'WebXRService', 'WebXRMode', 'WebXRClient', 'ARWorkspaceState',
+    'WEBSOCKETS_AVAILABLE', 'FLASK_AVAILABLE',
     'BlockchainService', 'NetworkType', 'NFTState', 'WalletInfo', 'OnChainNFT',
     'NFTRarity', 'NFTSessionMetrics', 'NFTTrait',
     'RARITY_CONFIG', 'RARITY_ORDER', 'NETWORK_CONFIGS', 'MINDFLOW_NFT_ABI',

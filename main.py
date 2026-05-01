@@ -19,6 +19,9 @@ from services.achievement_service import AchievementService
 from services.ddr_service import DDRService
 from services.wallet_manager import WalletManager
 from services.blockchain_service import BlockchainService
+from services.focus_proof_service import FocusProofService
+from services.redemption_service import RedemptionService
+from services.webxr_service import WebXRService
 from views.main_view import MainView
 from views.notification_view import NotificationView
 from controllers.main_controller import MainController
@@ -99,6 +102,9 @@ class DependencyContainer:
         self._ddr_service: DDRService | None = None
         self._wallet_manager: WalletManager | None = None
         self._blockchain_service: BlockchainService | None = None
+        self._focus_proof_service: FocusProofService | None = None
+        self._redemption_service: RedemptionService | None = None
+        self._webxr_service: WebXRService | None = None
         self._achievement_service: AchievementService | None = None
         self._main_view: MainView | None = None
         self._notification_view: NotificationView | None = None
@@ -215,6 +221,57 @@ class DependencyContainer:
             logger.info("BlockchainService 已创建")
         return self._blockchain_service
     
+    def get_focus_proof_service(self) -> FocusProofService | None:
+        if not getattr(config, 'FOCUS_PROOF_ENABLED', True):
+            return None
+        
+        if self._focus_proof_service is None:
+            wallet_manager = self.get_wallet_manager()
+            data_store = self.get_data_store_service()
+            
+            self._focus_proof_service = FocusProofService(
+                wallet_manager=wallet_manager,
+                data_store_service=data_store
+            )
+            logger.info("FocusProofService 已创建")
+        return self._focus_proof_service
+    
+    def get_redemption_service(self) -> RedemptionService | None:
+        if not getattr(config, 'REDEMPTION_ENABLED', True):
+            return None
+        
+        if self._redemption_service is None:
+            focus_proof_service = self.get_focus_proof_service()
+            wallet_manager = self.get_wallet_manager()
+            
+            self._redemption_service = RedemptionService(
+                focus_proof_service=focus_proof_service,
+                wallet_manager=wallet_manager
+            )
+            logger.info("RedemptionService 已创建")
+        return self._redemption_service
+    
+    def get_webxr_service(self) -> WebXRService | None:
+        if not getattr(config, 'WEBXR_ENABLED', True):
+            return None
+        
+        if self._webxr_service is None:
+            focus_proof_service = self.get_focus_proof_service()
+            redemption_service = self.get_redemption_service()
+            achievement_service = self.get_achievement_service()
+            timer_service = self.get_timer_service()
+            focus_service = self.get_focus_service()
+            
+            self._webxr_service = WebXRService(
+                focus_proof_service=focus_proof_service,
+                redemption_service=redemption_service,
+                achievement_service=achievement_service,
+                timer_service=timer_service,
+                focus_service=focus_service
+            )
+            logger.info("WebXRService 已创建")
+        return self._webxr_service
+    
     def get_achievement_service(self) -> AchievementService | None:
         if not config.ACHIEVEMENT_ENABLED:
             return None
@@ -314,6 +371,10 @@ def main():
     print("\n功能模块状态:")
     print(f"  • DDR动态难度调节: {'启用' if getattr(config, 'DDR_ENABLED', True) else '禁用'}")
     print(f"  • 区块链NFT: {'启用' if getattr(config, 'BLOCKCHAIN_ENABLED', False) else '禁用'}")
+    print(f"  • 钱包管理: {'启用' if getattr(config, 'WALLET_MANAGER_ENABLED', True) else '禁用'}")
+    print(f"  • 专注凭证PoW: {'启用' if getattr(config, 'FOCUS_PROOF_ENABLED', True) else '禁用'}")
+    print(f"  • 兑换系统: {'启用' if getattr(config, 'REDEMPTION_ENABLED', True) else '禁用'}")
+    print(f"  • WebXR AR空间: {'启用' if getattr(config, 'WEBXR_ENABLED', True) else '禁用'}")
     print(f"  • 强制休息机制: {'启用' if config.RESTRICTION_ENABLED else '禁用'}")
     print(f"  • 数据持久化: {'启用' if config.DATA_STORE_ENABLED else '禁用'}")
     print(f"  • LLM复盘引擎: {'启用' if config.REVIEW_ENABLED else '禁用'}")
@@ -325,55 +386,104 @@ def main():
         
         print("初始化所有服务...")
         container.initialize_all()
+        
+        webxr_service = container.get_webxr_service()
+        if webxr_service:
+            print("\n启动WebXR服务...")
+            success, msg = webxr_service.start()
+            if success:
+                print(f"  ✓ {msg}")
+            else:
+                print(f"  ✗ WebXR服务启动失败: {msg}")
+        
         print("✓ 所有服务初始化完成")
         
         print("\n" + "=" * 60)
-        print("🚀 MindFlow 增强版系统 v2 已成功启动！")
+        print("🚀 MindFlow 虚实融合沉浸式生产力系统 v3 已成功启动！")
         print("=" * 60)
         
-        print("\n新增功能说明:")
-        print("\n1. DDR动态难度调节系统:")
+        print("\n核心功能说明:")
+        
+        print("\n1. 专注凭证PoW区块链 (FocusProofService):")
+        print("   - 将每段专注时长封装为 NFT 凭证")
+        print("   - 本地模拟 PoW 挖矿 (4个前导零)")
+        print("   - 凭证稀有度: Bronze → Silver → Gold → Platinum → Diamond")
+        print("   - 专注时间越长、心流值越高，稀有度越高")
+        print("   - 3D数字盆栽根据累计专注时长生长")
+        
+        print("\n2. 虚实融合AR空间 (WebXRService):")
+        print("   - HTTP界面: http://localhost:8765")
+        print("   - WebSocket实时: ws://localhost:8766")
+        print("   - 支持WebXR沉浸式体验 (兼容Apple Vision Pro)")
+        print("   - 实时投影:")
+        print("     • 3D数字盆栽 (随专注度生长)")
+        print("     • 专注状态实时仪表板")
+        print("     • NFT成就展示柜")
+        print("     • 计时器3D悬浮显示")
+        
+        print("\n3. 兑换系统 (RedemptionService):")
+        print("   - 长春本地咖啡品牌合作:")
+        print("     • 长春咖啡时光 (朝阳区同志街)")
+        print("     • 云朵咖啡馆 (净月博硕路)")
+        print("     • 东师咖啡屋 (南关区人民大街)")
+        print("   - AR皮肤兑换:")
+        print("     • 樱花皮肤、极光效果、星空主题")
+        print("     • 金色成就展示柜、水晶计时器")
+        print("   - 虚拟道具:")
+        print("     • 双倍经验卡、稀有度提升卡")
+        
+        print("\n4. 3D数字盆栽生长机制:")
+        print("   - 种子: 0-30分钟")
+        print("   - 幼苗: 30-120分钟")
+        print("   - 盆栽: 120-300分钟")
+        print("   - 灌木: 300-600分钟")
+        print("   - 大树: 600分钟+")
+        print("   - 健康度与专注度挂钩")
+        print("   - 花朵数量反映稀有凭证数量")
+        
+        print("\n5. DDR动态难度调节系统:")
         print("   - 自动分析用户历史专注数据")
         print("   - 计算用户基线能力（平均会话时长、专注度、心流时长）")
         print("   - 根据基线动态调整成就门槛")
-        print("   - 校准阶段: 前5个会话用于建立基线")
-        print("   - 调整规则:")
-        print("     • 如果用户平均心流时长远低于原始门槛 → 降低要求")
-        print("     • 如果用户平均专注度远低于原始门槛 → 降低要求")
-        print("     • 如果用户进度较慢 → 调整会话数要求")
         
-        print("\n2. 区块链NFT集成:")
-        print("   - 支持以太坊和Polygon测试网")
-        print("   - 成就解锁时自动铸造NFT")
-        print("   - ERC-721标准兼容")
-        print("   - 支持Sepolia、Goerli、Mumbai测试网")
-        print("   - 配置说明:")
-        print("     • 设置 INFURA_API_KEY (从 infura.io 获取)")
-        print("     • 设置 NFT_CONTRACT_ADDRESS (部署的合约地址)")
-        print("     • 设置 BLOCKCHAIN_ENABLED = True")
+        print("\n6. 非托管钱包体系:")
+        print("   - BIP-39助记词生成 (12/15/18/21/24词)")
+        print("   - Keystore加密存储")
+        print("   - MetaMask JSON导入")
+        print("   - HD地址派生")
         
-        print("\n3. 智能合约ABI:")
-        print("   - 已内置 ERC-721 兼容合约 ABI")
-        print("   - 支持 safeMint 铸造函数")
-        print("   - 支持 tokenURI 元数据存储")
+        print("\n7. 元数据生成引擎:")
+        print("   - 实时数据 → NFT属性权重映射")
+        print("   - 专注时长 → 稀有度动态升级")
+        print("   - 心流值 → 属性计算因子")
+        print("   - 生成Session Quality评分")
         
-        print("\nDDR调整示例:")
-        print("   假设用户平均心流时长只有 15 分钟")
-        print("   原始成就 '深度沉浸' 要求 30 分钟")
-        print("   DDR系统将自动调整为 15-20 分钟")
-        print("   成就描述会显示: '单次心流状态持续15分钟以上 (原30分钟，已根据您的表现动态调整)'")
+        print("\nAPI端点 (WebXR服务启动后):")
+        print("   GET  /api/health          - 系统健康状态")
+        print("   GET  /api/workspace       - 工作空间状态")
+        print("   GET  /api/balance         - 专注积分余额")
+        print("   GET  /api/proofs          - 专注凭证列表")
+        print("   GET  /api/chain           - PoW区块链")
+        print("   GET  /api/redemption/items - 兑换商店")
+        print("   POST /api/redemption/redeem - 兑换物品")
+        print("   GET  /api/digital-plant   - 数字盆栽数据")
+        print("   GET  /api/achievements    - 成就列表")
         
         print("\n使用说明:")
         print("1. 点击「📷 开启摄像头」开始面部检测")
         print("2. 点击「▶️ 开始工作」启动番茄钟")
-        print("3. 系统自动记录您的专注模式并建立基线")
-        print("4. 5个会话后，DDR系统开始动态调整成就门槛")
-        print("5. 解锁成就时可选择铸造区块链NFT（需配置）")
+        print("3. 系统自动记录专注时长并生成PoW凭证")
+        print("4. 累计积分可在WebXR端兑换咖啡或AR皮肤")
+        print("5. 打开浏览器访问 http://localhost:8765 体验AR空间")
         
         print("\n祝您工作愉快！")
         
-        logger.info("MindFlow 增强版应用程序 v2 启动成功")
+        logger.info("MindFlow 虚实融合沉浸式生产力系统 v3 启动成功")
         container.run()
+        
+        if webxr_service and webxr_service.is_running:
+            webxr_service.stop()
+            logger.info("WebXR服务已停止")
         
     except DependencyError as e:
         logger.error(f"依赖错误: {e}")
