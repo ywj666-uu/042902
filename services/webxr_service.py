@@ -345,25 +345,11 @@ DEFAULT_INDEX_HTML = '''<!DOCTYPE html>
 '''
 
 
-class ThreadCoroutineBridge:
-    def __init__(self, loop: asyncio.AbstractEventLoop):
-        self._loop = loop
-        self._queue: asyncio.Queue = asyncio.Queue()
-    
-    def put_threadsafe(self, item: Any):
-        asyncio.run_coroutine_threadsafe(self._queue.put(item), self._loop)
-    
-    async def get(self) -> Any:
-        return await self._queue.get()
-    
-    def empty(self) -> bool:
-        return self._queue.empty()
-
-
 class AsyncWebXRService:
     DEFAULT_HTTP_PORT = 8765
     STATIC_DIR_NAME = "webxr_static"
     INDEX_FILENAME = "index.html"
+    START_TIMEOUT = 5.0
     
     def __init__(self,
                  enabled: bool = True,
@@ -397,7 +383,9 @@ class AsyncWebXRService:
         self._state_lock = asyncio.Lock()
         self._clients_lock = asyncio.Lock()
         
-        self._bridge: Optional[ThreadCoroutineBridge] = None
+        self._startup_event: threading.Event = threading.Event()
+        self._startup_error: Optional[str] = None
+        
         self._broadcast_task: Optional[asyncio.Task] = None
         self._update_task: Optional[asyncio.Task] = None
         
@@ -889,18 +877,26 @@ class AsyncWebXRService:
         return web.Response(text=DEFAULT_INDEX_HTML, content_type='text/html; charset=utf-8')
     
     async def _start_async(self):
-        self._app = await self._create_app()
+        try:
+            self._app = await self._create_app()
+            
+            self._runner = web.AppRunner(self._app)
+            await self._runner.setup()
+            
+            self._site = web.TCPSite(self._runner, '0.0.0.0', self._http_port)
+            await self._site.start()
+            
+            self._broadcast_task = asyncio.create_task(self._broadcast_workspace_updates())
+            
+            self._is_running = True
+            self._startup_event.set()
+            logger.info(f"Async WebXR 服务已启动: http://localhost:{self._http_port}")
         
-        self._runner = web.AppRunner(self._app)
-        await self._runner.setup()
-        
-        self._site = web.TCPSite(self._runner, '0.0.0.0', self._http_port)
-        await self._site.start()
-        
-        self._broadcast_task = asyncio.create_task(self._broadcast_workspace_updates())
-        
-        self._is_running = True
-        logger.info(f"Async WebXR 服务已启动: http://localhost:{self._http_port}")
+        except Exception as e:
+            self._startup_error = str(e)
+            self._startup_event.set()
+            logger.error(f"Async WebXR 服务启动失败: {e}")
+            raise
     
     async def _stop_async(self):
         self._should_stop = True
@@ -925,14 +921,13 @@ class AsyncWebXRService:
             await self._runner.cleanup()
         
         self._is_running = False
+        self._startup_event.clear()
         logger.info("Async WebXR 服务已停止")
     
     def _run_server_thread(self):
         try:
             self._loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self._loop)
-            
-            self._bridge = ThreadCoroutineBridge(self._loop)
             
             self._loop.run_until_complete(self._start_async())
             
@@ -945,6 +940,9 @@ class AsyncWebXRService:
         
         except Exception as e:
             logger.error(f"WebXR 服务器线程错误: {e}")
+            if not self._startup_event.is_set():
+                self._startup_error = str(e)
+                self._startup_event.set()
     
     def start(self) -> Tuple[bool, str]:
         if not self._enabled:
@@ -957,7 +955,10 @@ class AsyncWebXRService:
             return True, "服务已在运行"
         
         try:
+            self._startup_event.clear()
+            self._startup_error = None
             self._should_stop = False
+            
             self._server_thread = threading.Thread(
                 target=self._run_server_thread,
                 daemon=True,
@@ -965,8 +966,13 @@ class AsyncWebXRService:
             )
             self._server_thread.start()
             
-            import time as time_module
-            time_module.sleep(0.5)
+            startup_ready = self._startup_event.wait(timeout=self.START_TIMEOUT)
+            
+            if not startup_ready:
+                return False, f"服务启动超时 ({self.START_TIMEOUT}秒)"
+            
+            if self._startup_error:
+                return False, f"服务启动失败: {self._startup_error}"
             
             if self._is_running:
                 static_status, static_errors = self.get_static_validation_status()
@@ -998,14 +1004,6 @@ class AsyncWebXRService:
                 asyncio.run_coroutine_threadsafe(self._stop_async(), self._loop)
             except Exception as e:
                 logger.error(f"停止 WebXR 服务失败: {e}")
-    
-    def broadcast_from_thread(self, message_type: str, data: Dict[str, Any]):
-        if self._bridge:
-            self._bridge.put_threadsafe({
-                'type': message_type,
-                'data': data,
-                'timestamp': time.time()
-            })
     
     def get_status(self) -> Dict[str, Any]:
         return {
