@@ -1,32 +1,22 @@
 import json
 import os
 import time
+import asyncio
 import threading
 import logging
-import http.server
-import socketserver
-import urllib.parse
-from typing import Dict, Any, List, Optional, Tuple, Set
+from typing import Dict, Any, List, Optional, Tuple, Callable, Awaitable
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from enum import Enum
-import queue
 import uuid
 
 try:
-    import websockets
-    import asyncio
-    WEBSOCKETS_AVAILABLE = True
+    import aiohttp
+    from aiohttp import web
+    AIOHTTP_AVAILABLE = True
 except ImportError:
-    WEBSOCKETS_AVAILABLE = False
-    logging.warning("websockets 库未安装，WebSocket功能将不可用。运行: pip install websockets")
-
-try:
-    import flask
-    FLASK_AVAILABLE = True
-except ImportError:
-    FLASK_AVAILABLE = False
-    logging.warning("flask 库未安装，部分HTTP功能将受限。运行: pip install flask")
+    AIOHTTP_AVAILABLE = False
+    logging.warning("aiohttp 库未安装，异步HTTP功能将不可用。运行: pip install aiohttp")
 
 import config
 
@@ -46,6 +36,7 @@ class WebXRClient:
     connected_at: float
     last_seen: float
     mode: WebXRMode
+    ws: Any = None
     position: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     orientation: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
 
@@ -65,425 +56,7 @@ class ARWorkspaceState:
     notification_queue: List[Dict[str, Any]] = field(default_factory=list)
 
 
-class WebXRService:
-    DEFAULT_HTTP_PORT = 8765
-    DEFAULT_WS_PORT = 8766
-    
-    def __init__(self, 
-                 enabled: bool = True,
-                 focus_proof_service=None,
-                 redemption_service=None,
-                 achievement_service=None,
-                 timer_service=None,
-                 focus_service=None):
-        self._enabled = enabled and getattr(config, 'WEBXR_ENABLED', True)
-        self._lock = threading.RLock()
-        
-        self._focus_proof_service = focus_proof_service
-        self._redemption_service = redemption_service
-        self._achievement_service = achievement_service
-        self._timer_service = timer_service
-        self._focus_service = focus_service
-        
-        self._http_port = getattr(config, 'WEBXR_HTTP_PORT', self.DEFAULT_HTTP_PORT)
-        self._ws_port = getattr(config, 'WEBXR_WS_PORT', self.DEFAULT_WS_PORT)
-        
-        self._clients: Dict[str, WebXRClient] = {}
-        self._workspace_state = ARWorkspaceState()
-        
-        self._message_queue: queue.Queue = queue.Queue()
-        self._broadcast_queue: queue.Queue = queue.Queue()
-        
-        self._http_server: Optional[threading.Thread] = None
-        self._ws_server: Optional[asyncio.AbstractServer] = None
-        self._is_running = False
-        
-        self._update_thread: Optional[threading.Thread] = None
-        self._should_stop = False
-        
-        self._static_dir = os.path.join(os.path.dirname(__file__), '..', 'webxr_static')
-        
-        logger.info(
-            f"WebXRService 初始化完成 (enabled={self._enabled}, "
-            f"http_port={self._http_port}, ws_port={self._ws_port})"
-        )
-    
-    def _update_workspace_state(self):
-        with self._lock:
-            if self._timer_service:
-                timer_status = self._timer_service.get_status()
-                self._workspace_state.timer_remaining = timer_status.get('remaining_seconds', 0)
-                self._workspace_state.timer_state = timer_status.get('state', 'idle')
-                self._workspace_state.is_focusing = self._workspace_state.timer_state == 'focus'
-            
-            if self._focus_service:
-                focus_state = self._focus_service.get_current_state()
-                if focus_state:
-                    self._workspace_state.focus_level = focus_state.get('focus_score', 0.0)
-                    self._workspace_state.flow_value = focus_state.get('flow_value', 0.0)
-            
-            if self._focus_proof_service:
-                self._workspace_state.digital_plant = self._focus_proof_service.get_ar_digital_plant_data()
-            
-            if self._achievement_service:
-                achievements = self._achievement_service.get_latest_achievements(limit=10)
-                self._workspace_state.achievements_display = [
-                    {
-                        'name': a.get('name', ''),
-                        'icon': a.get('icon', '🏆'),
-                        'unlocked_at': a.get('unlocked_at', time.time()),
-                        'rarity': a.get('rarity', 'common'),
-                        'nft_id': a.get('nft_id')
-                    }
-                    for a in achievements
-                ]
-            
-            if self._redemption_service:
-                self._workspace_state.active_skins = self._get_active_skins()
-    
-    def _get_active_skins(self) -> List[str]:
-        if not self._redemption_service:
-            return []
-        
-        records = self._redemption_service.get_redemption_records(limit=20)
-        active_skins = []
-        
-        for record in records:
-            if record.get('category') == 'ar_skin':
-                item_id = record.get('item_id', '')
-                if item_id:
-                    active_skins.append(item_id)
-        
-        return active_skins
-    
-    def get_workspace_state(self) -> Dict[str, Any]:
-        with self._lock:
-            self._update_workspace_state()
-            
-            return {
-                'focus_level': round(self._workspace_state.focus_level, 2),
-                'flow_value': round(self._workspace_state.flow_value, 2),
-                'is_focusing': self._workspace_state.is_focusing,
-                'timer_remaining': self._workspace_state.timer_remaining,
-                'timer_state': self._workspace_state.timer_state,
-                'digital_plant': self._workspace_state.digital_plant,
-                'achievements_display': self._workspace_state.achievements_display,
-                'active_skins': self._workspace_state.active_skins,
-                'timestamp': time.time()
-            }
-    
-    def get_api_health(self) -> Dict[str, Any]:
-        return {
-            'status': 'running' if self._is_running else 'stopped',
-            'timestamp': time.time(),
-            'connected_clients': len(self._clients),
-            'focus_proof_available': self._focus_proof_service is not None,
-            'redemption_available': self._redemption_service is not None,
-            'achievement_available': self._achievement_service is not None
-        }
-    
-    def get_api_balance(self) -> Dict[str, Any]:
-        if not self._focus_proof_service:
-            return {'error': 'FocusProofService not available'}
-        
-        return self._focus_proof_service.get_balance()
-    
-    def get_api_proofs(self, limit: int = 20) -> Dict[str, Any]:
-        if not self._focus_proof_service:
-            return {'error': 'FocusProofService not available'}
-        
-        proofs = self._focus_proof_service.get_proofs(limit=limit)
-        return {
-            'proofs': proofs,
-            'count': len(proofs),
-            'timestamp': time.time()
-        }
-    
-    def get_api_chain(self, limit: int = 10) -> Dict[str, Any]:
-        if not self._focus_proof_service:
-            return {'error': 'FocusProofService not available'}
-        
-        chain = self._focus_proof_service.get_chain(limit=limit)
-        latest = self._focus_proof_service.get_latest_block()
-        valid, msg = self._focus_proof_service.verify_chain()
-        
-        return {
-            'chain': chain,
-            'latest_block': latest,
-            'chain_valid': valid,
-            'validation_message': msg,
-            'difficulty': '4 zeros',
-            'timestamp': time.time()
-        }
-    
-    def get_api_redemption_items(self, category: str = None) -> Dict[str, Any]:
-        if not self._redemption_service:
-            return {'error': 'RedemptionService not available'}
-        
-        if category == 'coffee':
-            items = self._redemption_service.get_coffee_items()
-        elif category == 'ar_skin':
-            items = self._redemption_service.get_ar_skin_items()
-        elif category == 'virtual':
-            items = self._redemption_service.get_virtual_items()
-        else:
-            items = self._redemption_service.get_available_items()
-        
-        return {
-            'items': items,
-            'category': category or 'all',
-            'timestamp': time.time()
-        }
-    
-    def post_api_redeem(self, item_id: str) -> Dict[str, Any]:
-        if not self._redemption_service:
-            return {'success': False, 'error': 'RedemptionService not available'}
-        
-        success, message, result = self._redemption_service.redeem_item(item_id)
-        
-        return {
-            'success': success,
-            'message': message,
-            'result': result,
-            'timestamp': time.time()
-        }
-    
-    def get_api_redemption_records(self, limit: int = 20) -> Dict[str, Any]:
-        if not self._redemption_service:
-            return {'error': 'RedemptionService not available'}
-        
-        records = self._redemption_service.get_redemption_records(limit=limit)
-        
-        return {
-            'records': records,
-            'count': len(records),
-            'timestamp': time.time()
-        }
-    
-    def get_api_achievements(self, limit: int = 20) -> Dict[str, Any]:
-        if not self._achievement_service:
-            return {'error': 'AchievementService not available'}
-        
-        achievements = self._achievement_service.get_latest_achievements(limit=limit)
-        
-        return {
-            'achievements': achievements,
-            'count': len(achievements),
-            'timestamp': time.time()
-        }
-    
-    def get_api_digital_plant(self) -> Dict[str, Any]:
-        if not self._focus_proof_service:
-            return {'error': 'FocusProofService not available'}
-        
-        plant_data = self._focus_proof_service.get_ar_digital_plant_data()
-        
-        return {
-            'plant': plant_data,
-            '3d_model_info': self._generate_3d_model_info(plant_data),
-            'timestamp': time.time()
-        }
-    
-    def _generate_3d_model_info(self, plant_data: Dict[str, Any]) -> Dict[str, Any]:
-        growth_stage = plant_data.get('growth_stage', 'seed')
-        primary_color = plant_data.get('primary_color', '#CD7F32')
-        health = plant_data.get('health', 100)
-        leaves_count = plant_data.get('leaves_count', 1)
-        flowers_count = plant_data.get('flowers_count', 0)
-        
-        stage_scales = {
-            'seed': 0.3,
-            'sprout': 0.5,
-            'plant': 0.8,
-            'bush': 1.2,
-            'tree': 1.8
-        }
-        
-        scale = stage_scales.get(growth_stage, 0.5)
-        
-        return {
-            'model_type': 'procedural',
-            'growth_stage': growth_stage,
-            'scale': scale,
-            'primary_color': primary_color,
-            'health': health,
-            'leaves_count': leaves_count,
-            'flowers_count': flowers_count,
-            'animations': ['sway', 'growth_pulse'] if health > 50 else ['wilting'],
-            'glow_intensity': max(0.2, health / 100),
-            'particle_effects': [
-                {'type': 'sparkles', 'count': flowers_count * 3 + leaves_count},
-                {'type': 'hearts', 'count': 1 if health > 90 else 0}
-            ]
-        }
-    
-    def get_client_count(self) -> int:
-        with self._lock:
-            return len(self._clients)
-    
-    def get_connected_clients(self) -> List[Dict[str, Any]]:
-        with self._lock:
-            return [
-                {
-                    'client_id': c.client_id,
-                    'connected_at': c.connected_at,
-                    'last_seen': c.last_seen,
-                    'mode': c.mode.value,
-                    'position': c.position,
-                    'orientation': c.orientation
-                }
-                for c in self._clients.values()
-            ]
-    
-    def broadcast_message(self, message_type: str, data: Dict[str, Any]):
-        message = {
-            'type': message_type,
-            'data': data,
-            'timestamp': time.time()
-        }
-        self._broadcast_queue.put(message)
-    
-    def _create_http_handler(self):
-        service = self
-        
-        class WebXRHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, directory=service._static_dir, **kwargs)
-            
-            def do_GET(self):
-                parsed_path = urllib.parse.urlparse(self.path)
-                path = parsed_path.path
-                query = urllib.parse.parse_qs(parsed_path.query)
-                
-                if path.startswith('/api/'):
-                    self._handle_api_get(path, query)
-                else:
-                    if path == '/' or path == '/index.html':
-                        self._serve_index_html()
-                    else:
-                        super().do_GET()
-            
-            def do_POST(self):
-                parsed_path = urllib.parse.urlparse(self.path)
-                path = parsed_path.path
-                
-                if path.startswith('/api/'):
-                    self._handle_api_post(path)
-                else:
-                    self.send_error(404, "Not Found")
-            
-            def _handle_api_get(self, path: str, query: Dict[str, List[str]]):
-                response = {}
-                status = 200
-                
-                try:
-                    if path == '/api/health':
-                        response = service.get_api_health()
-                    elif path == '/api/workspace':
-                        response = service.get_workspace_state()
-                    elif path == '/api/balance':
-                        response = service.get_api_balance()
-                    elif path == '/api/proofs':
-                        limit = int(query.get('limit', [20])[0])
-                        response = service.get_api_proofs(limit=limit)
-                    elif path == '/api/chain':
-                        limit = int(query.get('limit', [10])[0])
-                        response = service.get_api_chain(limit=limit)
-                    elif path == '/api/redemption/items':
-                        category = query.get('category', [None])[0]
-                        response = service.get_api_redemption_items(category=category)
-                    elif path == '/api/redemption/records':
-                        limit = int(query.get('limit', [20])[0])
-                        response = service.get_api_redemption_records(limit=limit)
-                    elif path == '/api/achievements':
-                        limit = int(query.get('limit', [20])[0])
-                        response = service.get_api_achievements(limit=limit)
-                    elif path == '/api/digital-plant':
-                        response = service.get_api_digital_plant()
-                    elif path == '/api/clients':
-                        response = {
-                            'clients': service.get_connected_clients(),
-                            'count': service.get_client_count()
-                        }
-                    else:
-                        response = {'error': f'Unknown API endpoint: {path}'}
-                        status = 404
-                
-                except Exception as e:
-                    response = {'error': str(e)}
-                    status = 500
-                
-                self._send_json_response(response, status)
-            
-            def _handle_api_post(self, path: str):
-                response = {}
-                status = 200
-                
-                try:
-                    content_length = int(self.headers.get('Content-Length', 0))
-                    body = self.rfile.read(content_length).decode('utf-8')
-                    data = json.loads(body) if body else {}
-                    
-                    if path == '/api/redemption/redeem':
-                        item_id = data.get('item_id', '')
-                        if not item_id:
-                            response = {'success': False, 'error': 'item_id is required'}
-                            status = 400
-                        else:
-                            response = service.post_api_redeem(item_id)
-                    
-                    elif path == '/api/chain/mint':
-                        if service._focus_proof_service:
-                            count, proof_ids = service._focus_proof_service.mint_pending_proofs()
-                            response = {
-                                'success': count > 0,
-                                'minted_count': count,
-                                'proof_ids': proof_ids
-                            }
-                        else:
-                            response = {'success': False, 'error': 'FocusProofService not available'}
-                    
-                    elif path == '/api/broadcast':
-                        message_type = data.get('type', 'custom')
-                        message_data = data.get('data', {})
-                        service.broadcast_message(message_type, message_data)
-                        response = {'success': True}
-                    
-                    else:
-                        response = {'error': f'Unknown API endpoint: {path}'}
-                        status = 404
-                
-                except Exception as e:
-                    response = {'error': str(e)}
-                    status = 500
-                
-                self._send_json_response(response, status)
-            
-            def _send_json_response(self, data: Dict[str, Any], status: int = 200):
-                response = json.dumps(data, ensure_ascii=False)
-                
-                self.send_response(status)
-                self.send_header('Content-type', 'application/json')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-                self.send_header('Access-Control-Allow-Headers', 'Content-Type')
-                self.send_header('Content-Length', str(len(response.encode('utf-8'))))
-                self.end_headers()
-                
-                self.wfile.write(response.encode('utf-8'))
-            
-            def _serve_index_html(self):
-                html_content = self._generate_index_html()
-                
-                self.send_response(200)
-                self.send_header('Content-type', 'text/html; charset=utf-8')
-                self.send_header('Content-Length', str(len(html_content.encode('utf-8'))))
-                self.end_headers()
-                
-                self.wfile.write(html_content.encode('utf-8'))
-            
-            def _generate_index_html(self) -> str:
-                return '''<!DOCTYPE html>
+DEFAULT_INDEX_HTML = '''<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
@@ -664,8 +237,8 @@ class WebXRService:
         }
         
         function connectWebSocket() {
-            const wsPort = window.location.port === '8765' ? '8766' : (parseInt(window.location.port) + 1);
-            const wsUrl = `ws://${window.location.hostname}:${wsPort}`;
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const wsUrl = `${protocol}//${window.location.host}/ws`;
             
             console.log('连接 WebSocket:', wsUrl);
             updateConnectionStatus('connecting');
@@ -768,215 +341,682 @@ class WebXRService:
         });
     </script>
 </body>
-</html>'''
-            
-            def log_message(self, format, *args):
-                logger.info(f"[HTTP] {format % args}")
-        
-        return WebXRHTTPRequestHandler
+</html>
+'''
+
+
+class ThreadCoroutineBridge:
+    def __init__(self, loop: asyncio.AbstractEventLoop):
+        self._loop = loop
+        self._queue: asyncio.Queue = asyncio.Queue()
     
-    def _run_http_server(self):
+    def put_threadsafe(self, item: Any):
+        asyncio.run_coroutine_threadsafe(self._queue.put(item), self._loop)
+    
+    async def get(self) -> Any:
+        return await self._queue.get()
+    
+    def empty(self) -> bool:
+        return self._queue.empty()
+
+
+class AsyncWebXRService:
+    DEFAULT_HTTP_PORT = 8765
+    STATIC_DIR_NAME = "webxr_static"
+    INDEX_FILENAME = "index.html"
+    
+    def __init__(self,
+                 enabled: bool = True,
+                 focus_proof_service=None,
+                 redemption_service=None,
+                 achievement_service=None,
+                 timer_service=None,
+                 focus_service=None):
+        
+        self._enabled = enabled and getattr(config, 'WEBXR_ENABLED', True)
+        self._focus_proof_service = focus_proof_service
+        self._redemption_service = redemption_service
+        self._achievement_service = achievement_service
+        self._timer_service = timer_service
+        self._focus_service = focus_service
+        
+        self._http_port = getattr(config, 'WEBXR_HTTP_PORT', self.DEFAULT_HTTP_PORT)
+        
+        self._clients: Dict[str, WebXRClient] = {}
+        self._workspace_state = ARWorkspaceState()
+        
+        self._is_running = False
+        self._should_stop = False
+        self._app: Optional[web.Application] = None
+        self._runner: Optional[web.AppRunner] = None
+        self._site: Optional[web.TCPSite] = None
+        
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._server_thread: Optional[threading.Thread] = None
+        
+        self._state_lock = asyncio.Lock()
+        self._clients_lock = asyncio.Lock()
+        
+        self._bridge: Optional[ThreadCoroutineBridge] = None
+        self._broadcast_task: Optional[asyncio.Task] = None
+        self._update_task: Optional[asyncio.Task] = None
+        
+        self._static_dir = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            self.STATIC_DIR_NAME
+        )
+        
+        self._static_resources_valid = False
+        self._static_validation_errors: List[str] = []
+        
+        self._validate_static_resources()
+        
+        logger.info(
+            f"AsyncWebXRService 初始化完成 (enabled={self._enabled}, "
+            f"http_port={self._http_port}, "
+            f"static_valid={self._static_resources_valid})"
+        )
+    
+    def _validate_static_resources(self):
+        errors = []
+        
+        if not os.path.exists(self._static_dir):
+            errors.append(f"静态资源目录不存在: {self._static_dir}")
+            
+            try:
+                os.makedirs(self._static_dir, exist_ok=True)
+                logger.info(f"已创建静态资源目录: {self._static_dir}")
+                errors = [f"已自动创建目录: {self._static_dir}"]
+            except Exception as e:
+                errors.append(f"无法创建目录: {e}")
+                self._static_validation_errors = errors
+                self._static_resources_valid = False
+                return
+        
+        index_path = os.path.join(self._static_dir, self.INDEX_FILENAME)
+        if not os.path.exists(index_path):
+            errors.append(f"index.html 不存在: {index_path}")
+            
+            try:
+                with open(index_path, 'w', encoding='utf-8') as f:
+                    f.write(DEFAULT_INDEX_HTML)
+                logger.info(f"已生成默认 index.html: {index_path}")
+                errors = [f"已自动生成默认 index.html"]
+            except Exception as e:
+                errors.append(f"无法生成 index.html: {e}")
+        
+        self._static_validation_errors = errors
+        self._static_resources_valid = os.path.exists(self._static_dir) and \
+                                       os.path.exists(os.path.join(self._static_dir, self.INDEX_FILENAME))
+        
+        if self._static_resources_valid:
+            logger.info(f"静态资源验证通过: {self._static_dir}")
+        else:
+            logger.warning(f"静态资源验证失败: {errors}")
+    
+    def get_static_validation_status(self) -> Tuple[bool, List[str]]:
+        return self._static_resources_valid, self._static_validation_errors
+    
+    async def _update_workspace_state(self):
+        async with self._state_lock:
+            if self._timer_service:
+                try:
+                    timer_status = self._timer_service.get_status()
+                    self._workspace_state.timer_remaining = timer_status.get('remaining_seconds', 0)
+                    self._workspace_state.timer_state = timer_status.get('state', 'idle')
+                    self._workspace_state.is_focusing = self._workspace_state.timer_state == 'focus'
+                except Exception as e:
+                    logger.debug(f"获取计时器状态失败: {e}")
+            
+            if self._focus_service:
+                try:
+                    focus_state = self._focus_service.get_current_state()
+                    if focus_state:
+                        self._workspace_state.focus_level = focus_state.get('focus_score', 0.0)
+                        self._workspace_state.flow_value = focus_state.get('flow_value', 0.0)
+                except Exception as e:
+                    logger.debug(f"获取专注状态失败: {e}")
+            
+            if self._focus_proof_service:
+                try:
+                    self._workspace_state.digital_plant = self._focus_proof_service.get_ar_digital_plant_data()
+                except Exception as e:
+                    logger.debug(f"获取数字盆栽数据失败: {e}")
+            
+            if self._achievement_service:
+                try:
+                    achievements = self._achievement_service.get_latest_achievements(limit=10)
+                    self._workspace_state.achievements_display = [
+                        {
+                            'name': a.get('name', ''),
+                            'icon': a.get('icon', '🏆'),
+                            'unlocked_at': a.get('unlocked_at', time.time()),
+                            'rarity': a.get('rarity', 'common'),
+                            'nft_id': a.get('nft_id')
+                        }
+                        for a in achievements
+                    ]
+                except Exception as e:
+                    logger.debug(f"获取成就列表失败: {e}")
+            
+            if self._redemption_service:
+                try:
+                    self._workspace_state.active_skins = self._get_active_skins()
+                except Exception as e:
+                    logger.debug(f"获取激活皮肤失败: {e}")
+    
+    def _get_active_skins(self) -> List[str]:
+        if not self._redemption_service:
+            return []
+        
         try:
-            handler = self._create_http_handler()
+            records = self._redemption_service.get_redemption_records(limit=20)
+            active_skins = []
             
-            with socketserver.TCPServer(("", self._http_port), handler) as httpd:
-                self._http_server_thread = threading.current_thread()
-                logger.info(f"HTTP 服务器已启动: http://localhost:{self._http_port}")
-                httpd.serve_forever()
-        
-        except Exception as e:
-            logger.error(f"HTTP 服务器启动失败: {e}")
+            for record in records:
+                if record.get('category') == 'ar_skin':
+                    item_id = record.get('item_id', '')
+                    if item_id:
+                        active_skins.append(item_id)
+            
+            return active_skins
+        except Exception:
+            return []
     
-    async def _ws_handler(self, websocket):
+    async def get_workspace_state(self) -> Dict[str, Any]:
+        await self._update_workspace_state()
+        
+        async with self._state_lock:
+            return {
+                'focus_level': round(self._workspace_state.focus_level, 2),
+                'flow_value': round(self._workspace_state.flow_value, 2),
+                'is_focusing': self._workspace_state.is_focusing,
+                'timer_remaining': self._workspace_state.timer_remaining,
+                'timer_state': self._workspace_state.timer_state,
+                'digital_plant': self._workspace_state.digital_plant,
+                'achievements_display': self._workspace_state.achievements_display,
+                'active_skins': self._workspace_state.active_skins,
+                'timestamp': time.time()
+            }
+    
+    async def get_api_health(self, request: web.Request) -> web.Response:
+        return web.json_response({
+            'status': 'running' if self._is_running else 'stopped',
+            'timestamp': time.time(),
+            'connected_clients': len(self._clients),
+            'focus_proof_available': self._focus_proof_service is not None,
+            'redemption_available': self._redemption_service is not None,
+            'achievement_available': self._achievement_service is not None,
+            'static_resources_valid': self._static_resources_valid,
+            'aiohttp_available': AIOHTTP_AVAILABLE
+        })
+    
+    async def get_api_workspace(self, request: web.Request) -> web.Response:
+        state = await self.get_workspace_state()
+        return web.json_response(state)
+    
+    async def get_api_balance(self, request: web.Request) -> web.Response:
+        if not self._focus_proof_service:
+            return web.json_response({'error': 'FocusProofService not available'}, status=503)
+        
+        balance = self._focus_proof_service.get_balance()
+        return web.json_response(balance)
+    
+    async def get_api_proofs(self, request: web.Request) -> web.Response:
+        if not self._focus_proof_service:
+            return web.json_response({'error': 'FocusProofService not available'}, status=503)
+        
+        limit = int(request.query.get('limit', 20))
+        proofs = self._focus_proof_service.get_proofs(limit=limit)
+        
+        return web.json_response({
+            'proofs': proofs,
+            'count': len(proofs),
+            'timestamp': time.time()
+        })
+    
+    async def get_api_chain(self, request: web.Request) -> web.Response:
+        if not self._focus_proof_service:
+            return web.json_response({'error': 'FocusProofService not available'}, status=503)
+        
+        limit = int(request.query.get('limit', 10))
+        chain = self._focus_proof_service.get_chain(limit=limit)
+        latest = self._focus_proof_service.get_latest_block()
+        valid, msg = self._focus_proof_service.verify_chain()
+        
+        return web.json_response({
+            'chain': chain,
+            'latest_block': latest,
+            'chain_valid': valid,
+            'validation_message': msg,
+            'difficulty': '4 zeros',
+            'timestamp': time.time()
+        })
+    
+    async def get_api_redemption_items(self, request: web.Request) -> web.Response:
+        if not self._redemption_service:
+            return web.json_response({'error': 'RedemptionService not available'}, status=503)
+        
+        category = request.query.get('category')
+        
+        if category == 'coffee':
+            items = self._redemption_service.get_coffee_items()
+        elif category == 'ar_skin':
+            items = self._redemption_service.get_ar_skin_items()
+        elif category == 'virtual':
+            items = self._redemption_service.get_virtual_items()
+        else:
+            items = self._redemption_service.get_available_items()
+        
+        return web.json_response({
+            'items': items,
+            'category': category or 'all',
+            'timestamp': time.time()
+        })
+    
+    async def post_api_redeem(self, request: web.Request) -> web.Response:
+        if not self._redemption_service:
+            return web.json_response({'success': False, 'error': 'RedemptionService not available'}, status=503)
+        
+        try:
+            data = await request.json()
+            item_id = data.get('item_id', '')
+            
+            if not item_id:
+                return web.json_response({
+                    'success': False,
+                    'error': 'item_id is required'
+                }, status=400)
+            
+            success, message, result = self._redemption_service.redeem_item(item_id)
+            
+            return web.json_response({
+                'success': success,
+                'message': message,
+                'result': result,
+                'timestamp': time.time()
+            })
+        
+        except json.JSONDecodeError:
+            return web.json_response({
+                'success': False,
+                'error': 'Invalid JSON'
+            }, status=400)
+    
+    async def post_api_chain_mint(self, request: web.Request) -> web.Response:
+        if not self._focus_proof_service:
+            return web.json_response({'success': False, 'error': 'FocusProofService not available'}, status=503)
+        
+        count, proof_ids = self._focus_proof_service.mint_pending_proofs()
+        
+        return web.json_response({
+            'success': count > 0,
+            'minted_count': count,
+            'proof_ids': proof_ids
+        })
+    
+    async def get_api_redemption_records(self, request: web.Request) -> web.Response:
+        if not self._redemption_service:
+            return web.json_response({'error': 'RedemptionService not available'}, status=503)
+        
+        limit = int(request.query.get('limit', 20))
+        records = self._redemption_service.get_redemption_records(limit=limit)
+        
+        return web.json_response({
+            'records': records,
+            'count': len(records),
+            'timestamp': time.time()
+        })
+    
+    async def get_api_achievements(self, request: web.Request) -> web.Response:
+        if not self._achievement_service:
+            return web.json_response({'error': 'AchievementService not available'}, status=503)
+        
+        limit = int(request.query.get('limit', 20))
+        achievements = self._achievement_service.get_latest_achievements(limit=limit)
+        
+        return web.json_response({
+            'achievements': achievements,
+            'count': len(achievements),
+            'timestamp': time.time()
+        })
+    
+    async def get_api_digital_plant(self, request: web.Request) -> web.Response:
+        if not self._focus_proof_service:
+            return web.json_response({'error': 'FocusProofService not available'}, status=503)
+        
+        plant_data = self._focus_proof_service.get_ar_digital_plant_data()
+        
+        return web.json_response({
+            'plant': plant_data,
+            '3d_model_info': self._generate_3d_model_info(plant_data),
+            'timestamp': time.time()
+        })
+    
+    async def get_api_clients(self, request: web.Request) -> web.Response:
+        async with self._clients_lock:
+            clients_info = [
+                {
+                    'client_id': c.client_id,
+                    'connected_at': c.connected_at,
+                    'last_seen': c.last_seen,
+                    'mode': c.mode.value,
+                    'position': c.position,
+                    'orientation': c.orientation
+                }
+                for c in self._clients.values()
+            ]
+        
+        return web.json_response({
+            'clients': clients_info,
+            'count': len(clients_info)
+        })
+    
+    def _generate_3d_model_info(self, plant_data: Dict[str, Any]) -> Dict[str, Any]:
+        growth_stage = plant_data.get('growth_stage', 'seed')
+        primary_color = plant_data.get('primary_color', '#CD7F32')
+        health = plant_data.get('health', 100)
+        leaves_count = plant_data.get('leaves_count', 1)
+        flowers_count = plant_data.get('flowers_count', 0)
+        
+        stage_scales = {
+            'seed': 0.3,
+            'sprout': 0.5,
+            'plant': 0.8,
+            'bush': 1.2,
+            'tree': 1.8
+        }
+        
+        scale = stage_scales.get(growth_stage, 0.5)
+        
+        return {
+            'model_type': 'procedural',
+            'growth_stage': growth_stage,
+            'scale': scale,
+            'primary_color': primary_color,
+            'health': health,
+            'leaves_count': leaves_count,
+            'flowers_count': flowers_count,
+            'animations': ['sway', 'growth_pulse'] if health > 50 else ['wilting'],
+            'glow_intensity': max(0.2, health / 100),
+            'particle_effects': [
+                {'type': 'sparkles', 'count': flowers_count * 3 + leaves_count},
+                {'type': 'hearts', 'count': 1 if health > 90 else 0}
+            ]
+        }
+    
+    async def _ws_handler(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        
         client_id = str(uuid.uuid4())
         client = WebXRClient(
             client_id=client_id,
             connected_at=time.time(),
             last_seen=time.time(),
-            mode=WebXRMode.SIMULATION
+            mode=WebXRMode.SIMULATION,
+            ws=ws
         )
         
-        with self._lock:
+        async with self._clients_lock:
             self._clients[client_id] = client
         
         logger.info(f"WebSocket 客户端已连接: {client_id}")
         
         try:
-            async for message in websocket:
-                try:
-                    data = json.loads(message)
-                    message_type = data.get('type', '')
-                    
-                    with self._lock:
-                        if client_id in self._clients:
-                            self._clients[client_id].last_seen = time.time()
-                    
-                    if message_type == 'subscribe':
-                        channel = data.get('channel', '')
-                        logger.info(f"客户端 {client_id} 订阅频道: {channel}")
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                        message_type = data.get('type', '')
                         
-                        workspace_state = self.get_workspace_state()
-                        await websocket.send(json.dumps({
-                            'type': 'workspace_update',
-                            'data': workspace_state,
-                            'timestamp': time.time()
-                        }))
+                        async with self._clients_lock:
+                            if client_id in self._clients:
+                                self._clients[client_id].last_seen = time.time()
+                        
+                        if message_type == 'subscribe':
+                            channel = data.get('channel', '')
+                            logger.info(f"客户端 {client_id} 订阅频道: {channel}")
+                            
+                            workspace_state = await self.get_workspace_state()
+                            await ws.send_json({
+                                'type': 'workspace_update',
+                                'data': workspace_state,
+                                'timestamp': time.time()
+                            })
+                        
+                        elif message_type == 'ping':
+                            await ws.send_json({
+                                'type': 'pong',
+                                'timestamp': time.time()
+                            })
                     
-                    elif message_type == 'ping':
-                        await websocket.send(json.dumps({
-                            'type': 'pong',
-                            'timestamp': time.time()
-                        }))
+                    except json.JSONDecodeError:
+                        logger.warning(f"收到无效的 WebSocket 消息: {msg.data[:100]}")
                 
-                except json.JSONDecodeError:
-                    logger.warning(f"收到无效的 WebSocket 消息: {message[:100]}")
+                elif msg.type == aiohttp.WSMsgType.ERROR:
+                    logger.error(f"WebSocket 连接错误: {ws.exception()}")
         
+        except asyncio.CancelledError:
+            pass
         except Exception as e:
-            logger.error(f"WebSocket 客户端错误: {e}")
+            logger.error(f"WebSocket 处理错误: {e}")
         
         finally:
-            with self._lock:
+            async with self._clients_lock:
                 if client_id in self._clients:
                     del self._clients[client_id]
             
             logger.info(f"WebSocket 客户端已断开: {client_id}")
+        
+        return ws
     
-    async def _broadcast_task(self):
+    async def _broadcast_workspace_updates(self):
+        interval = getattr(config, 'WEBXR_UPDATE_INTERVAL', 1.0)
+        
         while not self._should_stop:
             try:
-                try:
-                    message = self._broadcast_queue.get(timeout=1.0)
+                async with self._clients_lock:
+                    if not self._clients:
+                        await asyncio.sleep(interval)
+                        continue
+                
+                workspace_state = await self.get_workspace_state()
+                message = {
+                    'type': 'workspace_update',
+                    'data': workspace_state,
+                    'timestamp': time.time()
+                }
+                
+                async with self._clients_lock:
+                    clients_to_remove = []
+                    for client_id, client in self._clients.items():
+                        try:
+                            if client.ws and not client.ws.closed:
+                                await client.ws.send_json(message)
+                        except Exception as e:
+                            logger.debug(f"发送消息到客户端 {client_id} 失败: {e}")
+                            clients_to_remove.append(client_id)
                     
-                    workspace_state = self.get_workspace_state()
-                    update_message = {
-                        'type': 'workspace_update',
-                        'data': workspace_state,
-                        'timestamp': time.time()
-                    }
-                    
-                    logger.debug(f"准备广播工作空间更新")
-                    
-                except queue.Empty:
-                    pass
+                    for client_id in clients_to_remove:
+                        del self._clients[client_id]
+                
+                await asyncio.sleep(interval)
             
+            except asyncio.CancelledError:
+                break
             except Exception as e:
                 logger.error(f"广播任务错误: {e}")
-            
-            await asyncio.sleep(0.1)
+                await asyncio.sleep(interval)
     
-    async def _periodic_update_task(self):
-        while not self._should_stop:
+    async def _create_app(self) -> web.Application:
+        app = web.Application()
+        
+        app.router.add_get('/api/health', self.get_api_health)
+        app.router.add_get('/api/workspace', self.get_api_workspace)
+        app.router.add_get('/api/balance', self.get_api_balance)
+        app.router.add_get('/api/proofs', self.get_api_proofs)
+        app.router.add_get('/api/chain', self.get_api_chain)
+        app.router.add_get('/api/redemption/items', self.get_api_redemption_items)
+        app.router.add_post('/api/redemption/redeem', self.post_api_redeem)
+        app.router.add_get('/api/redemption/records', self.get_api_redemption_records)
+        app.router.add_post('/api/chain/mint', self.post_api_chain_mint)
+        app.router.add_get('/api/achievements', self.get_api_achievements)
+        app.router.add_get('/api/digital-plant', self.get_api_digital_plant)
+        app.router.add_get('/api/clients', self.get_api_clients)
+        
+        app.router.add_get('/ws', self._ws_handler)
+        
+        if self._static_resources_valid:
+            app.router.add_static('/static/', path=self._static_dir, name='static')
+        
+        app.router.add_get('/', self._handle_index)
+        app.router.add_get('/index.html', self._handle_index)
+        
+        return app
+    
+    async def _handle_index(self, request: web.Request) -> web.Response:
+        index_path = os.path.join(self._static_dir, self.INDEX_FILENAME)
+        
+        if self._static_resources_valid and os.path.exists(index_path):
             try:
-                with self._lock:
-                    if self._clients:
-                        workspace_state = self.get_workspace_state()
-                        logger.debug(f"工作空间状态: focus={workspace_state.get('focus_level', 0)}, "
-                                   f"flow={workspace_state.get('flow_value', 0)}")
-            
+                with open(index_path, 'r', encoding='utf-8') as f:
+                    content = f.read()
+                return web.Response(text=content, content_type='text/html; charset=utf-8')
             except Exception as e:
-                logger.error(f"定期更新任务错误: {e}")
-            
-            await asyncio.sleep(1.0)
-    
-    async def _run_ws_server_async(self):
-        if not WEBSOCKETS_AVAILABLE:
-            logger.warning("websockets 库未安装，WebSocket 服务器未启动")
-            return
+                logger.warning(f"读取 index.html 失败: {e}")
         
+        return web.Response(text=DEFAULT_INDEX_HTML, content_type='text/html; charset=utf-8')
+    
+    async def _start_async(self):
+        self._app = await self._create_app()
+        
+        self._runner = web.AppRunner(self._app)
+        await self._runner.setup()
+        
+        self._site = web.TCPSite(self._runner, '0.0.0.0', self._http_port)
+        await self._site.start()
+        
+        self._broadcast_task = asyncio.create_task(self._broadcast_workspace_updates())
+        
+        self._is_running = True
+        logger.info(f"Async WebXR 服务已启动: http://localhost:{self._http_port}")
+    
+    async def _stop_async(self):
+        self._should_stop = True
+        
+        if self._broadcast_task:
+            self._broadcast_task.cancel()
+            try:
+                await self._broadcast_task
+            except asyncio.CancelledError:
+                pass
+        
+        async with self._clients_lock:
+            for client in self._clients.values():
+                if client.ws and not client.ws.closed:
+                    try:
+                        await client.ws.close()
+                    except:
+                        pass
+            self._clients.clear()
+        
+        if self._runner:
+            await self._runner.cleanup()
+        
+        self._is_running = False
+        logger.info("Async WebXR 服务已停止")
+    
+    def _run_server_thread(self):
         try:
-            self._ws_server = await websockets.serve(
-                self._ws_handler,
-                "0.0.0.0",
-                self._ws_port
-            )
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
             
-            logger.info(f"WebSocket 服务器已启动: ws://localhost:{self._ws_port}")
+            self._bridge = ThreadCoroutineBridge(self._loop)
             
-            asyncio.create_task(self._broadcast_task())
-            asyncio.create_task(self._periodic_update_task())
+            self._loop.run_until_complete(self._start_async())
             
-            await self._ws_server.wait_closed()
+            try:
+                self._loop.run_forever()
+            except KeyboardInterrupt:
+                pass
+            
+            self._loop.run_until_complete(self._stop_async())
         
         except Exception as e:
-            logger.error(f"WebSocket 服务器启动失败: {e}")
-    
-    def _run_ws_server(self):
-        try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            
-            loop.run_until_complete(self._run_ws_server_async())
-        
-        except Exception as e:
-            logger.error(f"WebSocket 服务器线程错误: {e}")
+            logger.error(f"WebXR 服务器线程错误: {e}")
     
     def start(self) -> Tuple[bool, str]:
         if not self._enabled:
             return False, "WebXR 服务未启用"
         
-        with self._lock:
-            if self._is_running:
-                return True, "服务已在运行"
-            
+        if not AIOHTTP_AVAILABLE:
+            return False, "aiohttp 库未安装。请运行: pip install aiohttp"
+        
+        if self._is_running:
+            return True, "服务已在运行"
+        
+        try:
             self._should_stop = False
+            self._server_thread = threading.Thread(
+                target=self._run_server_thread,
+                daemon=True,
+                name="Async-WebXR"
+            )
+            self._server_thread.start()
             
-            try:
-                self._http_server = threading.Thread(
-                    target=self._run_http_server,
-                    daemon=True,
-                    name="WebXR-HTTP"
-                )
-                self._http_server.start()
+            import time as time_module
+            time_module.sleep(0.5)
+            
+            if self._is_running:
+                static_status, static_errors = self.get_static_validation_status()
                 
-                if WEBSOCKETS_AVAILABLE:
-                    self._ws_thread = threading.Thread(
-                        target=self._run_ws_server,
-                        daemon=True,
-                        name="WebXR-WS"
-                    )
-                    self._ws_thread.start()
-                
-                self._is_running = True
-                
-                logger.info(f"WebXR 服务已启动，HTTP端口={self._http_port}, WebSocket端口={self._ws_port}")
-                
-                return (
-                    True, 
+                message = (
                     f"WebXR服务已启动！\n"
                     f"HTTP界面: http://localhost:{self._http_port}\n"
-                    f"WebSocket: ws://localhost:{self._ws_port}\n"
-                    f"{'websockets可用' if WEBSOCKETS_AVAILABLE else 'websockets未安装'}"
+                    f"WebSocket: ws://localhost:{self._http_port}/ws\n"
+                    f"静态资源: {'有效' if static_status else '警告'}"
                 )
-            
-            except Exception as e:
-                logger.error(f"启动 WebXR 服务失败: {e}")
-                return False, str(e)
+                
+                if static_errors:
+                    message += f"\n静态资源状态: {', '.join(static_errors)}"
+                
+                return True, message
+            else:
+                return False, "服务启动失败，请检查日志"
+        
+        except Exception as e:
+            logger.error(f"启动 WebXR 服务失败: {e}")
+            return False, str(e)
     
     def stop(self):
-        with self._lock:
-            if not self._is_running:
-                return
-            
-            self._should_stop = True
-            self._is_running = False
-            
-            if self._ws_server:
-                self._ws_server.close()
-            
-            logger.info("WebXR 服务已停止")
+        if not self._is_running:
+            return
+        
+        if self._loop:
+            try:
+                asyncio.run_coroutine_threadsafe(self._stop_async(), self._loop)
+            except Exception as e:
+                logger.error(f"停止 WebXR 服务失败: {e}")
+    
+    def broadcast_from_thread(self, message_type: str, data: Dict[str, Any]):
+        if self._bridge:
+            self._bridge.put_threadsafe({
+                'type': message_type,
+                'data': data,
+                'timestamp': time.time()
+            })
     
     def get_status(self) -> Dict[str, Any]:
-        with self._lock:
-            return {
-                'enabled': self._enabled,
-                'running': self._is_running,
-                'http_port': self._http_port,
-                'ws_port': self._ws_port,
-                'websockets_available': WEBSOCKETS_AVAILABLE,
-                'flask_available': FLASK_AVAILABLE,
-                'connected_clients': len(self._clients),
-                'workspace_state': self.get_workspace_state()
-            }
+        return {
+            'enabled': self._enabled,
+            'running': self._is_running,
+            'http_port': self._http_port,
+            'aiohttp_available': AIOHTTP_AVAILABLE,
+            'connected_clients': len(self._clients),
+            'static_resources_valid': self._static_resources_valid,
+            'static_dir': self._static_dir
+        }
     
     @property
     def is_enabled(self) -> bool:
@@ -985,3 +1025,35 @@ class WebXRService:
     @property
     def is_running(self) -> bool:
         return self._is_running
+
+
+if AIOHTTP_AVAILABLE:
+    WebXRService = AsyncWebXRService
+else:
+    logger.warning("aiohttp 未安装，WebXRService 将使用兼容模式")
+    
+    class WebXRService:
+        def __init__(self, *args, **kwargs):
+            logger.warning("aiohttp 未安装，WebXRService 不可用。请运行: pip install aiohttp")
+            self._enabled = False
+        
+        def start(self) -> Tuple[bool, str]:
+            return False, "aiohttp 未安装。请运行: pip install aiohttp"
+        
+        def stop(self):
+            pass
+        
+        def get_status(self) -> Dict[str, Any]:
+            return {
+                'enabled': False,
+                'running': False,
+                'error': 'aiohttp 未安装'
+            }
+        
+        @property
+        def is_enabled(self) -> bool:
+            return False
+        
+        @property
+        def is_running(self) -> bool:
+            return False
